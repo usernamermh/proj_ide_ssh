@@ -16,7 +16,7 @@
         --accent-soft: rgba(20, 95, 85, 0.12);
         --warn: #b45b30;
         --code: #161616;
-        --workspace-height: 78vh;
+        --workspace-height: 94vh;
       }
 
       * {
@@ -37,7 +37,7 @@
       }
 
       .shell {
-        width: min(90vw, 1920px);
+        width: min(95vw, 1920px);
         max-width: none;
         margin: 0 auto;
         padding: 16px 8px 24px;
@@ -389,7 +389,7 @@
 
       .env-summary-grid {
         display: grid;
-        grid-template-columns: repeat(2, minmax(0, 1fr));
+        grid-template-columns: repeat(3, minmax(0, 1fr));
         gap: 6px 10px;
       }
 
@@ -832,12 +832,6 @@
     <main class="shell">
       <section class="hero">
         <div class="eyebrow">Remote IDE Prototype</div>
-        <h1>Multi-server SSH workspace, remote editing, and Python intelligence</h1>
-        <div class="subtitle">
-          This slice turns the prototype into a real coding surface: import many SSH environments, switch to one click,
-          browse the remote workspace, edit files locally, save back through SSH, and talk to a remote
-          <code>pyright-langserver</code> for hover, completion, and go-to-definition.
-        </div>
       </section>
 
       <section class="layout">
@@ -869,9 +863,6 @@
             <div class="card-inner">
               <div class="toolbar">
                 <h2>Remote Files</h2>
-                <div class="toolbar-actions">
-                  <button id="upButton" class="secondary">Up</button>
-                </div>
               </div>
               <div id="currentPath" class="pathbar">No environment selected</div>
               <div id="explorer" class="explorer-list"></div>
@@ -1273,7 +1264,6 @@
             <div class="env-summary-title">
               <strong>No active environment</strong>
             </div>
-            <div class="mini">Pick a server from the list to load files and Python intelligence.</div>
           `;
           return;
         }
@@ -1286,7 +1276,7 @@
               state.currentLspStatus.initialized ? "ready" : "starting"
             }`
           : "not connected";
-        const titleLabel = isConnected ? summaryEnv.hostAlias : `Last environment: ${summaryEnv.hostAlias}`;
+        const titleLabel = isConnected ? summaryEnv.hostAlias : `Current environment: ${summaryEnv.hostAlias}`;
         activeEnvSummary.innerHTML = `
           <div class="env-summary-title">
             <strong>${escapeHtml(titleLabel)}</strong>
@@ -1304,26 +1294,6 @@
             <div>
               <span class="mini">workspace</span>
               <div>${escapeHtml(summaryEnv.defaultWorkspacePath || "(missing)")}</div>
-            </div>
-            <div>
-              <span class="mini">current dir</span>
-              <div>${escapeHtml(isConnected ? state.currentPath || resumeSession.currentPath || "(not loaded)" : resumeSession.currentPath || "(not loaded)")}</div>
-            </div>
-            <div>
-              <span class="mini">resume</span>
-              <div>${escapeHtml(resumeSession.currentFilePath || "(no file)")}</div>
-            </div>
-            <div>
-              <span class="mini">lsp</span>
-              <div>${escapeHtml(lspLabel)}</div>
-            </div>
-            <div>
-              <span class="mini">analysis root</span>
-              <div>${escapeHtml(workspaceRoot || "(not resolved)")}</div>
-            </div>
-            <div>
-              <span class="mini">probe</span>
-              <div>${escapeHtml(isConnected ? probeStatus.detail : "Connect explicitly to start probing and loading files.")}</div>
             </div>
           </div>
         `;
@@ -2175,8 +2145,7 @@
                 probeStatus.label.replace("status: ", ""),
               )}</span>
             </div>
-            <div class="env-meta" title="${escapeHtml(env.hostName)}:${env.port} | ${escapeHtml(env.user || "unknown")} | ${escapeHtml(env.defaultWorkspacePath || "(missing)") }">${escapeHtml(env.hostName)}:${env.port} | ${escapeHtml(env.user || "unknown")} | ${escapeHtml(env.defaultWorkspacePath || "(missing)")}</div>
-            <div class="env-meta">${escapeHtml(env.authMode)} | ${escapeHtml(usedLabel)} | ${escapeHtml(selectionSummary)}</div>
+            <div class="env-meta" title="${escapeHtml(env.hostName)}:${env.port} | ${escapeHtml(env.user || "unknown")} | ${escapeHtml(env.defaultWorkspacePath || "(missing)") }">${escapeHtml(env.hostName)}:${env.port} | ${escapeHtml(env.user || "unknown")} | ${escapeHtml(env.defaultWorkspacePath || "(missing)")} | ${escapeHtml(env.authMode)} | ${escapeHtml(usedLabel)} | ${escapeHtml(selectionSummary)}</div>
           `;
 
           const actions = document.createElement("div");
@@ -3504,13 +3473,7 @@
       document.getElementById("refreshButton").onclick = bootstrap;
       document.getElementById("bootstrapLspButton").onclick = bootstrapLsp;
       document.getElementById("saveButton").onclick = saveCurrentFile;
-      document.getElementById("upButton").onclick = async () => {
-        if (!state.currentPath || state.currentPath === "/") {
-          return;
-        }
-        state.currentPath = state.currentPath.replace(/\/+$/, "").replace(/\/[^/]+$/, "") || "/";
-        await loadDirectory();
-      };
+
 
       window.addEventListener("beforeunload", () => {
         persistSelectedEnvironmentSession();
