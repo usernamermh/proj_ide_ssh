@@ -460,13 +460,13 @@
       .entry-row {
         display: flex;
         align-items: center;
-        gap: 8px;
+        gap: 6px;
         min-width: 0;
         width: 100%;
-        padding: 9px 10px;
-        border: 1px solid var(--line);
-        border-radius: 16px;
-        background: rgba(255, 255, 255, 0.55);
+        padding: 2px 4px;
+        border: 0;
+        border-radius: 6px;
+        background: transparent;
       }
 
       .entry-toggle {
@@ -2497,13 +2497,6 @@
           const row = document.createElement("div");
           row.className = "entry-row";
 
-          const toggle = document.createElement("button");
-          toggle.type = "button";
-          toggle.className = "entry-toggle";
-          toggle.textContent = entry.isDirectory ? (isExpanded ? "v" : ">") : "-";
-          toggle.title = entry.isDirectory ? (isExpanded ? "Collapse directory" : "Expand directory") : "File";
-          toggle.disabled = !entry.isDirectory;
-
           const kind = document.createElement("span");
           kind.className = `entry-kind ${entry.isDirectory ? "dir" : "file"}`;
           kind.textContent = entry.isDirectory
@@ -2517,12 +2510,10 @@
           label.textContent = entry.name;
 
           if (entry.isDirectory) {
-            const onToggle = async (event) => {
+            label.onclick = async (event) => {
               event.stopPropagation();
               await toggleDirectoryEntry(entry.path);
             };
-            toggle.onclick = onToggle;
-            label.onclick = onToggle;
           } else {
             label.onclick = async (event) => {
               event.stopPropagation();
@@ -2537,7 +2528,6 @@
             };
           }
 
-          row.appendChild(toggle);
           row.appendChild(kind);
           row.appendChild(label);
           item.appendChild(row);
@@ -2568,12 +2558,7 @@
           const row = document.createElement("div");
           row.className = "entry-row";
 
-          const toggle = document.createElement("button");
-          toggle.type = "button";
-          toggle.className = "entry-toggle";
-          toggle.textContent = entry.isDirectory ? (isExpanded ? "▾" : "▸") : "•";
-          toggle.title = entry.isDirectory ? (isExpanded ? "Collapse directory" : "Expand directory") : "File";
-          toggle.disabled = !entry.isDirectory;
+          // toggle 按钮已移除，让文件/文件夹直接显示
 
           const icon = document.createElement("span");
           icon.className = `entry-icon ${entry.isDirectory ? "dir" : "file"}`;
@@ -2590,12 +2575,10 @@
           meta.title = entry.isDirectory ? "" : `.${entry.name.split(".").pop() || ""}`;
 
           if (entry.isDirectory) {
-            const onToggle = async (event) => {
+            label.onclick = async (event) => {
               event.stopPropagation();
               await toggleDirectoryEntry(entry.path);
             };
-            toggle.onclick = onToggle;
-            label.onclick = onToggle;
           } else {
             label.onclick = async (event) => {
               event.stopPropagation();
@@ -2610,7 +2593,6 @@
             };
           }
 
-          row.appendChild(toggle);
           row.appendChild(icon);
           row.appendChild(label);
           if (!entry.isDirectory && meta.textContent) {
@@ -2644,13 +2626,6 @@
           const row = document.createElement("div");
           row.className = "entry-row";
 
-          const toggle = document.createElement("button");
-          toggle.type = "button";
-          toggle.className = "entry-toggle";
-          toggle.textContent = entry.isDirectory ? (isExpanded ? "v" : ">") : ".";
-          toggle.title = entry.isDirectory ? (isExpanded ? "Collapse directory" : "Expand directory") : "File";
-          toggle.disabled = !entry.isDirectory;
-
           const icon = document.createElement("span");
           icon.className = `entry-icon ${entry.isDirectory ? "dir" : "file"}`;
 
@@ -2666,12 +2641,10 @@
           meta.title = entry.isDirectory ? "" : `.${entry.name.split(".").pop() || ""}`;
 
           if (entry.isDirectory) {
-            const onToggle = async (event) => {
+            label.onclick = async (event) => {
               event.stopPropagation();
               await toggleDirectoryEntry(entry.path);
             };
-            toggle.onclick = onToggle;
-            label.onclick = onToggle;
           } else {
             label.onclick = async (event) => {
               event.stopPropagation();
@@ -2686,7 +2659,6 @@
             };
           }
 
-          row.appendChild(toggle);
           row.appendChild(icon);
           row.appendChild(label);
           if (!entry.isDirectory && meta.textContent) {
@@ -3156,12 +3128,7 @@
           const row = document.createElement("div");
           row.className = "entry-row";
 
-          const toggle = document.createElement("button");
-          toggle.type = "button";
-          toggle.className = "entry-toggle";
-          toggle.textContent = entry.isDirectory ? (isExpanded ? "▾" : "▸") : "•";
-          toggle.title = entry.isDirectory ? (isExpanded ? "Collapse directory" : "Expand directory") : "File";
-          toggle.disabled = !entry.isDirectory;
+          // toggle 按钮已移除，让文件/文件夹直接显示
 
           const label = document.createElement("button");
           label.type = "button";
@@ -3170,12 +3137,10 @@
           label.textContent = `${entry.isDirectory ? "📁" : "📄"} ${entry.name}`;
 
           if (entry.isDirectory) {
-            const onToggle = async (event) => {
+            label.onclick = async (event) => {
               event.stopPropagation();
               await toggleDirectoryEntry(entry.path);
             };
-            toggle.onclick = onToggle;
-            label.onclick = onToggle;
           } else {
             label.onclick = async (event) => {
               event.stopPropagation();
@@ -3190,7 +3155,6 @@
             };
           }
 
-          row.appendChild(toggle);
           row.appendChild(label);
           item.appendChild(row);
           container.appendChild(item);
