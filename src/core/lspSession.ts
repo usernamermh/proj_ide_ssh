@@ -1,0 +1,702 @@
+import { Client, ClientChannel } from "ssh2";
+import {
+  EnvironmentRecord,
+  LspCompletionItem,
+  LspDiagnostic,
+  LspHoverResult,
+  LspLocation,
+  LspPosition,
+} from "./types";
+
+interface JsonRpcRequest {
+  jsonrpc: "2.0";
+  id: number;
+  method: string;
+  params?: unknown;
+}
+
+interface JsonRpcNotification {
+  jsonrpc: "2.0";
+  method: string;
+  params?: unknown;
+}
+
+interface JsonRpcServerRequest extends JsonRpcNotification {
+  id: number;
+}
+
+interface JsonRpcResponse {
+  jsonrpc: "2.0";
+  id: number;
+  result?: unknown;
+  error?: {
+    code: number;
+    message: string;
+    data?: unknown;
+  };
+}
+
+interface PublishDiagnosticsParams {
+  uri: string;
+  diagnostics: LspDiagnostic[];
+}
+
+interface TextDocumentState {
+  version: number;
+  text: string;
+  languageId: string;
+  isOpen: boolean;
+}
+
+function remotePathToUri(path: string): string {
+  return `file://${path}`;
+}
+
+function uriToRemotePath(uri: string): string {
+  return uri.replace(/^file:\/\//, "");
+}
+
+function formatJsonRpcMessage(payload: JsonRpcRequest | JsonRpcNotification): string {
+  const body = JSON.stringify(payload);
+  return `Content-Length: ${Buffer.byteLength(body, "utf8")}\r\n\r\n${body}`;
+}
+
+function shellEscape(value: string): string {
+  return `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
+export class RemoteLspSession {
+  private readonly environment: EnvironmentRecord;
+  private client: Client | null = null;
+  private stream: ClientChannel | null = null;
+  private recvBuffer = Buffer.alloc(0);
+  private nextId = 1;
+  private isInitialized = false;
+  private startupPromise: Promise<void> | null = null;
+  private readonly pending = new Map<
+    number,
+    {
+      resolve: (value: unknown) => void;
+      reject: (reason?: unknown) => void;
+    }
+  >();
+  private readonly diagnostics = new Map<string, LspDiagnostic[]>();
+  private readonly documents = new Map<string, TextDocumentState>();
+  private readonly status = {
+    connected: false,
+    initialized: false,
+    serverCommand: "pyright-langserver --stdio",
+    workspacePath: "",
+    lastError: "",
+  };
+
+  constructor(environment: EnvironmentRecord) {
+    this.environment = environment;
+  }
+
+  getStatus(): Record<string, unknown> {
+    return {
+      ...this.status,
+      openDocuments: [...this.documents.keys()],
+    };
+  }
+
+  getDiagnostics(remotePath: string): LspDiagnostic[] {
+    return this.diagnostics.get(remotePathToUri(remotePath)) ?? [];
+  }
+
+  simulateTransportDrop(reason = "remote LSP transport dropped"): void {
+    try {
+      this.stream?.close();
+    } catch (_error) {
+      // ignore
+    }
+    try {
+      this.client?.end();
+    } catch (_error) {
+      // ignore
+    }
+    this.resetRuntimeState(reason);
+  }
+
+  dispose(reason = "remote LSP session disposed"): void {
+    for (const pending of this.pending.values()) {
+      pending.reject(new Error(reason));
+    }
+    this.pending.clear();
+    try {
+      this.stream?.close();
+    } catch (_error) {
+      // ignore
+    }
+    try {
+      this.client?.end();
+    } catch (_error) {
+      // ignore
+    }
+    this.resetRuntimeState(reason);
+  }
+
+  async ensureStarted(): Promise<void> {
+    if (this.isInitialized && this.stream) {
+      return;
+    }
+    if (this.startupPromise) {
+      return this.startupPromise;
+    }
+
+    const workspacePath = this.environment.defaultWorkspacePath;
+    if (!workspacePath) {
+      throw new Error("workspace path is missing for LSP startup");
+    }
+
+    this.startupPromise = new Promise<void>((resolve, reject) => {
+      const client = new Client();
+      let settled = false;
+
+      const finish = (error?: Error) => {
+        if (!settled) {
+          settled = true;
+          if (error) {
+            reject(error);
+          } else {
+            resolve();
+          }
+        }
+      };
+
+      client
+        .on("ready", () => {
+          const command = `cd ${shellEscape(workspacePath)} && pyright-langserver --stdio`;
+          client.exec(command, (error, stream) => {
+            if (error || !stream) {
+              finish(error ?? new Error("failed to start remote LSP process"));
+              return;
+            }
+
+            this.client = client;
+            this.stream = stream;
+            this.status.connected = true;
+            this.status.serverCommand = command;
+            this.status.workspacePath = workspacePath;
+            this.attachStreamHandlers(stream);
+            finish();
+          });
+        })
+        .on("error", (error: Error) => {
+          this.status.lastError = error.message;
+          finish(error);
+        })
+        .on("close", () => {
+          this.resetRuntimeState("remote LSP client closed");
+        })
+        .connect({
+          host: this.environment.hostName,
+          port: this.environment.port,
+          username: this.environment.user,
+          password: this.environment.importedPassword || undefined,
+          readyTimeout: 8000,
+          tryKeyboard: Boolean(this.environment.importedPassword),
+          keepaliveInterval: 1000,
+        });
+    });
+    try {
+      await this.startupPromise;
+      const rootUri = remotePathToUri(workspacePath);
+      await this.request("initialize", {
+        processId: process.pid,
+        rootUri,
+        rootPath: workspacePath,
+        workspaceFolders: [
+          {
+            uri: rootUri,
+            name: this.environment.hostAlias,
+          },
+        ],
+        capabilities: {
+          workspace: {
+            configuration: true,
+          },
+          textDocument: {
+            synchronization: {
+              didSave: true,
+              dynamicRegistration: false,
+              willSave: false,
+            },
+            completion: {
+              completionItem: {
+                documentationFormat: ["plaintext", "markdown"],
+                snippetSupport: false,
+              },
+            },
+            hover: {
+              contentFormat: ["markdown", "plaintext"],
+            },
+          },
+        },
+        clientInfo: {
+          name: "proj-ide-ssh",
+          version: "0.1.0",
+        },
+      });
+      this.notify("initialized", {});
+      this.isInitialized = true;
+      this.status.initialized = true;
+      this.status.lastError = "";
+      this.reopenKnownDocuments();
+    } finally {
+      this.startupPromise = null;
+    }
+  }
+
+  async openDocument(remotePath: string, text: string, languageId = "python"): Promise<void> {
+    await this.performWithRestart(async () => {
+      await this.ensureStarted();
+      const uri = remotePathToUri(remotePath);
+      const existing = this.documents.get(uri);
+      if (existing) {
+        if (existing.text !== text) {
+          await this.changeDocument(remotePath, text);
+        }
+        return;
+      }
+      this.documents.set(uri, {
+        version: 1,
+        text,
+        languageId,
+        isOpen: true,
+      });
+      this.notify("textDocument/didOpen", {
+        textDocument: {
+          uri,
+          languageId,
+          version: 1,
+          text,
+        },
+      });
+    });
+  }
+
+  async changeDocument(remotePath: string, text: string): Promise<void> {
+    await this.performWithRestart(async () => {
+      await this.ensureStarted();
+      const uri = remotePathToUri(remotePath);
+      const existing = this.documents.get(uri);
+      if (!existing) {
+        await this.openDocument(remotePath, text);
+        return;
+      }
+
+      const nextVersion = existing.version + 1;
+      this.documents.set(uri, {
+        ...existing,
+        version: nextVersion,
+        text,
+      });
+      this.notify("textDocument/didChange", {
+        textDocument: {
+          uri,
+          version: nextVersion,
+        },
+        contentChanges: [{ text }],
+      });
+    });
+  }
+
+  async saveDocument(remotePath: string): Promise<void> {
+    await this.performWithRestart(async () => {
+      await this.ensureStarted();
+      const uri = remotePathToUri(remotePath);
+      this.notify("textDocument/didSave", {
+        textDocument: { uri },
+      });
+    });
+  }
+
+  async hover(remotePath: string, position: LspPosition): Promise<LspHoverResult | null> {
+    await this.ensureStarted();
+    const result = await this.requestWithRestart("textDocument/hover", {
+      textDocument: { uri: remotePathToUri(remotePath) },
+      position,
+    });
+    if (!result) {
+      return null;
+    }
+
+    const hoverPayload = result as {
+      contents?: unknown;
+      range?: LspHoverResult["range"];
+    };
+
+    return {
+      contents: this.stringifyHoverContents(hoverPayload.contents),
+      range: hoverPayload.range,
+    };
+  }
+
+  async definition(remotePath: string, position: LspPosition): Promise<LspLocation[]> {
+    await this.ensureStarted();
+    const result = await this.requestWithRestart("textDocument/definition", {
+      textDocument: { uri: remotePathToUri(remotePath) },
+      position,
+    });
+    if (!result) {
+      return [];
+    }
+    return (Array.isArray(result) ? result : [result]) as LspLocation[];
+  }
+
+  async completion(remotePath: string, position: LspPosition): Promise<LspCompletionItem[]> {
+    await this.ensureStarted();
+    const result = await this.requestWithRestart("textDocument/completion", {
+      textDocument: { uri: remotePathToUri(remotePath) },
+      position,
+    });
+    if (!result) {
+      return [];
+    }
+
+    if (Array.isArray(result)) {
+      return result as LspCompletionItem[];
+    }
+
+    const completionList = result as { items?: LspCompletionItem[] };
+    return completionList.items ?? [];
+  }
+
+  private stringifyHoverContents(contents: unknown): string {
+    if (!contents) {
+      return "";
+    }
+    if (typeof contents === "string") {
+      return contents;
+    }
+    if (Array.isArray(contents)) {
+      return contents.map((item) => this.stringifyHoverContents(item)).join("\n\n");
+    }
+    if (typeof contents === "object") {
+      const payload = contents as { language?: string; value?: string; kind?: string };
+      if (typeof payload.value === "string") {
+        return payload.value;
+      }
+      if (typeof payload.kind === "string") {
+        return payload.kind;
+      }
+    }
+    return String(contents);
+  }
+
+  private attachStreamHandlers(stream: ClientChannel): void {
+    stream.on("data", (chunk: Buffer) => {
+      this.recvBuffer = Buffer.concat([this.recvBuffer, chunk]);
+      this.drainMessages();
+    });
+    stream.stderr.on("data", (chunk: Buffer) => {
+      this.status.lastError = chunk.toString("utf8");
+    });
+    stream.on("close", () => {
+      for (const pending of this.pending.values()) {
+        pending.reject(new Error("remote LSP stream closed"));
+      }
+      this.pending.clear();
+      this.resetRuntimeState("remote LSP stream closed");
+    });
+  }
+
+  private reopenKnownDocuments(): void {
+    for (const [uri, document] of this.documents.entries()) {
+      if (!document.isOpen || !this.stream) {
+        continue;
+      }
+      this.notify("textDocument/didOpen", {
+        textDocument: {
+          uri,
+          languageId: document.languageId,
+          version: document.version,
+          text: document.text,
+        },
+      });
+    }
+  }
+
+  private resetRuntimeState(message?: string): void {
+    this.status.connected = false;
+    this.status.initialized = false;
+    this.isInitialized = false;
+    this.stream = null;
+    this.client = null;
+    this.recvBuffer = Buffer.alloc(0);
+    if (message) {
+      this.status.lastError = message;
+    }
+  }
+
+  private isRecoverableRequestError(error: unknown): boolean {
+    if (!(error instanceof Error)) {
+      return false;
+    }
+    return /stream closed|not available|client closed|transport dropped|socket closed|write after end|econnreset/i.test(
+      error.message,
+    );
+  }
+
+  private async performWithRestart<T>(action: () => Promise<T>): Promise<T> {
+    try {
+      return await action();
+    } catch (error) {
+      if (!this.isRecoverableRequestError(error)) {
+        throw error;
+      }
+      this.resetRuntimeState(error instanceof Error ? error.message : "remote LSP operation failed");
+      await this.ensureStarted();
+      return action();
+    }
+  }
+
+  private drainMessages(): void {
+    while (true) {
+      const headerEnd = this.recvBuffer.indexOf("\r\n\r\n");
+      if (headerEnd === -1) {
+        return;
+      }
+
+      const headerText = this.recvBuffer.slice(0, headerEnd).toString("utf8");
+      const match = /Content-Length:\s*(\d+)/i.exec(headerText);
+      if (!match) {
+        this.recvBuffer = this.recvBuffer.slice(headerEnd + 4);
+        continue;
+      }
+
+      const contentLength = Number.parseInt(match[1], 10);
+      const totalLength = headerEnd + 4 + contentLength;
+      if (this.recvBuffer.length < totalLength) {
+        return;
+      }
+
+      const payloadText = this.recvBuffer.slice(headerEnd + 4, totalLength).toString("utf8");
+      this.recvBuffer = this.recvBuffer.slice(totalLength);
+      const payload = JSON.parse(payloadText) as JsonRpcResponse | JsonRpcNotification;
+      this.handlePayload(payload);
+    }
+  }
+
+  private handlePayload(payload: JsonRpcResponse | JsonRpcNotification): void {
+    if ("method" in payload && "id" in payload) {
+      this.handleServerRequest(payload as JsonRpcServerRequest);
+      return;
+    }
+
+    if ("method" in payload && payload.method === "textDocument/publishDiagnostics") {
+      const params = payload.params as PublishDiagnosticsParams | undefined;
+      if (params?.uri) {
+        this.diagnostics.set(params.uri, params.diagnostics ?? []);
+      }
+      return;
+    }
+
+    if ("method" in payload && payload.method === "window/logMessage") {
+      const params = payload.params as { message?: string } | undefined;
+      if (params?.message) {
+        this.status.lastError = params.message;
+      }
+      return;
+    }
+
+    if ("method" in payload) {
+      return;
+    }
+
+    const pending = this.pending.get(payload.id);
+    if (!pending) {
+      return;
+    }
+    this.pending.delete(payload.id);
+    if (payload.error) {
+      pending.reject(new Error(payload.error.message));
+      return;
+    }
+    pending.resolve(payload.result);
+  }
+
+  private async request(method: string, params?: unknown): Promise<unknown> {
+    if (!this.isStreamWritable()) {
+      throw new Error("remote LSP stream is not available");
+    }
+    const stream = this.stream;
+    if (!stream) {
+      throw new Error("remote LSP stream is not available");
+    }
+    const id = this.nextId++;
+    const payload: JsonRpcRequest = {
+      jsonrpc: "2.0",
+      id,
+      method,
+      params,
+    };
+
+    const promise = new Promise<unknown>((resolve, reject) => {
+      this.pending.set(id, { resolve, reject });
+    });
+    stream.write(formatJsonRpcMessage(payload));
+    return promise;
+  }
+
+  private async requestWithRestart(method: string, params?: unknown): Promise<unknown> {
+    try {
+      return await this.request(method, params);
+    } catch (error) {
+      if (!this.isRecoverableRequestError(error)) {
+        throw error;
+      }
+      this.resetRuntimeState(error instanceof Error ? error.message : "remote LSP request failed");
+      await this.ensureStarted();
+      return this.request(method, params);
+    }
+  }
+
+  private notify(method: string, params?: unknown): void {
+    if (!this.isStreamWritable()) {
+      throw new Error("remote LSP stream is not available");
+    }
+    const stream = this.stream;
+    if (!stream) {
+      throw new Error("remote LSP stream is not available");
+    }
+    const payload: JsonRpcNotification = {
+      jsonrpc: "2.0",
+      method,
+      params,
+    };
+    stream.write(formatJsonRpcMessage(payload));
+  }
+
+  private respond(id: number, result: unknown): void {
+    if (!this.isStreamWritable()) {
+      throw new Error("remote LSP stream is not available");
+    }
+    const stream = this.stream;
+    if (!stream) {
+      throw new Error("remote LSP stream is not available");
+    }
+    const body = JSON.stringify({
+      jsonrpc: "2.0",
+      id,
+      result,
+    });
+    stream.write(`Content-Length: ${Buffer.byteLength(body, "utf8")}\r\n\r\n${body}`);
+  }
+
+  private handleServerRequest(payload: JsonRpcServerRequest): void {
+    switch (payload.method) {
+      case "workspace/configuration": {
+        const params = payload.params as { items?: Array<{ section?: string }> } | undefined;
+        const items = params?.items ?? [];
+        const result = items.map((item) => {
+          if (item.section === "python") {
+            return {
+              pythonPath: this.environment.preferredPythonPath ?? "python3",
+            };
+          }
+          if (item.section === "python.analysis") {
+            return {
+              diagnosticMode: "openFilesOnly",
+              typeCheckingMode: "basic",
+              autoSearchPaths: true,
+              useLibraryCodeForTypes: true,
+              indexing: false,
+            };
+          }
+          return {};
+        });
+        this.respond(payload.id, result);
+        return;
+      }
+      case "client/registerCapability":
+      case "client/unregisterCapability":
+      case "window/workDoneProgress/create":
+      case "workspace/codeLens/refresh":
+      case "workspace/semanticTokens/refresh":
+      case "workspace/inlayHint/refresh": {
+        this.respond(payload.id, null);
+        return;
+      }
+      default: {
+        this.respond(payload.id, null);
+      }
+    }
+  }
+
+  private isStreamWritable(): boolean {
+    const stream = this.stream as (ClientChannel & {
+      destroyed?: boolean;
+      writable?: boolean;
+      writableEnded?: boolean;
+    }) | null;
+    return Boolean(stream && stream.writable !== false && !stream.destroyed && !stream.writableEnded);
+  }
+}
+
+export class RemoteLspSessionManager {
+  private readonly sessions = new Map<string, RemoteLspSession>();
+
+  getSession(environment: EnvironmentRecord): RemoteLspSession {
+    let session = this.sessions.get(environment.id);
+    if (!session) {
+      session = new RemoteLspSession(environment);
+      this.sessions.set(environment.id, session);
+    }
+    return session;
+  }
+
+  getExistingSession(environmentId: string): RemoteLspSession | null {
+    return this.sessions.get(environmentId) ?? null;
+  }
+
+  findSessionByRemotePath(remotePath: string): RemoteLspSession | null {
+    const uri = remotePathToUri(remotePath);
+    for (const session of this.sessions.values()) {
+      const status = session.getStatus() as { openDocuments?: string[] };
+      if (status.openDocuments?.includes(uri)) {
+        return session;
+      }
+    }
+    return null;
+  }
+
+  findSessionByWorkspacePath(workspacePath: string): RemoteLspSession | null {
+    for (const session of this.sessions.values()) {
+      const status = session.getStatus() as { workspacePath?: string };
+      if (status.workspacePath === workspacePath) {
+        return session;
+      }
+    }
+    return null;
+  }
+
+  resetSession(environmentId: string, reason = "remote LSP session reset"): boolean {
+    const session = this.sessions.get(environmentId);
+    if (!session) {
+      return false;
+    }
+    session.dispose(reason);
+    this.sessions.delete(environmentId);
+    return true;
+  }
+
+  dropTransport(environmentId: string, reason = "remote LSP transport dropped"): boolean {
+    const session = this.sessions.get(environmentId);
+    if (!session) {
+      return false;
+    }
+    session.simulateTransportDrop(reason);
+    return true;
+  }
+
+  remotePathToUri(remotePath: string): string {
+    return remotePathToUri(remotePath);
+  }
+
+  uriToRemotePath(uri: string): string {
+    return uriToRemotePath(uri);
+  }
+}

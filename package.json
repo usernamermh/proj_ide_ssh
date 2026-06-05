@@ -1,0 +1,24 @@
+{
+  "name": "proj-ide-ssh",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Prototype multi-server IDE over SSH with remote code intelligence.",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "dev": "tsx watch src/server.ts",
+    "start": "node dist/server.js",
+    "check": "tsc --noEmit -p tsconfig.json"
+  },
+  "dependencies": {
+    "express": "^4.21.2",
+    "monaco-editor": "^0.52.2",
+    "ssh2": "^1.16.0"
+  },
+  "devDependencies": {
+    "@types/express": "^5.0.3",
+    "@types/node": "^24.0.1",
+    "@types/ssh2": "^1.15.5",
+    "tsx": "^4.20.3",
+    "typescript": "^5.8.3"
+  }
+}

@@ -1,0 +1,3524 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Remote IDE Prototype</title>
+    <style>
+      :root {
+        --bg-1: #f7f3ea;
+        --bg-2: #eadfca;
+        --panel: rgba(255, 252, 247, 0.88);
+        --line: rgba(36, 33, 29, 0.12);
+        --text: #1c1b18;
+        --muted: #6b645a;
+        --accent: #145f55;
+        --accent-soft: rgba(20, 95, 85, 0.12);
+        --warn: #b45b30;
+        --code: #161616;
+        --workspace-height: 78vh;
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      body {
+        margin: 0;
+        color: var(--text);
+        font-family: "Segoe UI", "PingFang SC", sans-serif;
+        min-height: 100vh;
+        overflow-x: hidden;
+        overflow-y: auto;
+        background:
+          radial-gradient(circle at top left, rgba(180, 91, 48, 0.18), transparent 25%),
+          radial-gradient(circle at top right, rgba(20, 95, 85, 0.18), transparent 28%),
+          linear-gradient(135deg, var(--bg-1), var(--bg-2));
+      }
+
+      .shell {
+        width: min(90vw, 1920px);
+        max-width: none;
+        margin: 0 auto;
+        padding: 16px 8px 24px;
+        position: relative;
+        height: auto;
+        min-height: 100vh;
+        display: grid;
+        grid-template-rows: auto minmax(0, 1fr);
+        overflow: visible;
+      }
+
+      .hero {
+        display: grid;
+        gap: 4px;
+        margin-bottom: 8px;
+      }
+
+      .eyebrow {
+        color: var(--accent);
+        text-transform: uppercase;
+        letter-spacing: 0.16em;
+        font-size: 10px;
+      }
+
+      h1 {
+        margin: 0;
+        font-size: clamp(18px, 2vw, 28px);
+        line-height: 1.05;
+        max-width: 980px;
+      }
+
+      .subtitle {
+        max-width: 980px;
+        color: var(--muted);
+        font-size: 12px;
+        line-height: 1.25;
+      }
+
+      .layout {
+        display: grid;
+        gap: 16px;
+        min-height: 0;
+        grid-template-rows: auto minmax(0, 1fr);
+        overflow: visible;
+      }
+
+      .workspace-grid {
+        display: grid;
+        gap: 16px;
+        grid-template-columns: 264px minmax(0, 1fr);
+        align-items: stretch;
+        min-height: 0;
+        overflow: hidden;
+      }
+
+      .card {
+        min-height: 0;
+        background: var(--panel);
+        border: 1px solid var(--line);
+        border-radius: 24px;
+        backdrop-filter: blur(10px);
+        box-shadow: 0 18px 42px rgba(48, 35, 18, 0.08);
+      }
+
+      .card-inner {
+        display: flex;
+        flex-direction: column;
+        min-height: 0;
+        padding: 16px;
+      }
+
+      .env-card .card-inner {
+        min-height: 0;
+        max-height: none;
+        overflow: visible;
+      }
+
+      .env-card {
+        max-height: none;
+        overflow: visible;
+      }
+
+      .workspace-card .card-inner,
+      .editor-card .card-inner {
+        min-height: 0;
+        height: 100%;
+        overflow: hidden;
+      }
+
+      .workspace-card .card-inner {
+        display: flex;
+        flex-direction: column;
+      }
+
+      .editor-card .card-inner {
+        display: grid;
+        grid-template-rows: auto auto minmax(0, 1fr);
+      }
+
+      .workspace-card,
+      .editor-card {
+        height: var(--workspace-height);
+        max-height: var(--workspace-height);
+        overflow: hidden;
+      }
+
+      .toolbar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        margin-bottom: 12px;
+      }
+
+      .toolbar h2 {
+        margin: 0;
+        font-size: 18px;
+      }
+
+      .toolbar-actions {
+        display: flex;
+        gap: 8px;
+        flex-wrap: wrap;
+      }
+
+      button {
+        border: 0;
+        border-radius: 999px;
+        padding: 10px 16px;
+        background: var(--accent);
+        color: white;
+        cursor: pointer;
+        font-weight: 600;
+      }
+
+      button.secondary {
+        background: var(--accent-soft);
+        color: var(--accent);
+      }
+
+      button:disabled {
+        cursor: not-allowed;
+        opacity: 0.5;
+      }
+
+      .env-list,
+      .explorer-list {
+        display: grid;
+        gap: 10px;
+        overflow: auto;
+      }
+
+      .env-list {
+        max-height: min(32vh, 340px);
+      }
+
+      .explorer-list {
+        display: block;
+        flex: 1 1 auto;
+        min-height: 0;
+        height: auto;
+        max-height: 100%;
+        overflow-y: scroll;
+        overflow-x: hidden;
+        overscroll-behavior: contain;
+        padding-right: 2px;
+        border: 1px solid var(--line);
+        border-radius: 18px;
+        background: rgba(255, 255, 255, 0.45);
+        scrollbar-gutter: stable;
+        scrollbar-width: auto;
+        scrollbar-color: rgba(20, 95, 85, 0.42) rgba(36, 33, 29, 0.08);
+      }
+
+      .explorer-list::-webkit-scrollbar {
+        width: 12px;
+      }
+
+      .explorer-list::-webkit-scrollbar-track {
+        background: rgba(36, 33, 29, 0.08);
+        border-radius: 999px;
+      }
+
+      .explorer-list::-webkit-scrollbar-thumb {
+        background: rgba(20, 95, 85, 0.42);
+        border-radius: 999px;
+      }
+
+      .env-item,
+      .entry {
+        border: 1px solid var(--line);
+        border-radius: 18px;
+        background: rgba(255, 255, 255, 0.55);
+      }
+
+      .env-item {
+        padding: 14px;
+      }
+
+      .env-item.active {
+        border-color: rgba(20, 95, 85, 0.3);
+        background: rgba(20, 95, 85, 0.08);
+      }
+
+      .env-item.preferred {
+        border-color: rgba(20, 95, 85, 0.16);
+        background: rgba(20, 95, 85, 0.04);
+      }
+
+      .env-heading,
+      .env-name,
+      .entry-name {
+        font-weight: 700;
+      }
+
+      .env-heading {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        margin-bottom: 2px;
+      }
+
+      .env-meta,
+      .entry-meta,
+      .pathbar,
+      .muted,
+      .mini {
+        color: var(--muted);
+        font-size: 13px;
+      }
+
+      .env-meta {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+
+      .env-actions {
+        display: flex;
+        gap: 8px;
+        flex-wrap: wrap;
+        margin-top: 8px;
+      }
+
+      .status-badge {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        border-radius: 999px;
+        padding: 5px 10px;
+        font-size: 12px;
+        background: rgba(110, 94, 77, 0.12);
+        color: var(--muted);
+      }
+
+      .status-badge.online {
+        background: rgba(20, 95, 85, 0.12);
+        color: var(--accent);
+      }
+
+      .status-badge.offline {
+        background: rgba(180, 91, 48, 0.14);
+        color: var(--warn);
+      }
+
+      .status-badge.probing {
+        background: rgba(181, 161, 106, 0.18);
+        color: #7a652e;
+      }
+
+      .env-controls {
+        display: grid;
+        gap: 10px;
+        margin-bottom: 12px;
+      }
+
+      .env-search {
+        width: 100%;
+        border-radius: 14px;
+        border: 1px solid var(--line);
+        background: rgba(255, 255, 255, 0.72);
+        color: var(--text);
+        padding: 10px 12px;
+        font: inherit;
+      }
+
+      .env-search:focus {
+        outline: 2px solid rgba(20, 95, 85, 0.22);
+        border-color: rgba(20, 95, 85, 0.35);
+      }
+
+      .recent-envs {
+        display: flex;
+        gap: 8px;
+        flex-wrap: wrap;
+      }
+
+      .recent-chip {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        border-radius: 999px;
+        border: 1px solid var(--line);
+        background: rgba(255, 255, 255, 0.65);
+        color: var(--text);
+        padding: 8px 12px;
+        cursor: pointer;
+        white-space: nowrap;
+        font-size: 13px;
+      }
+
+      .recent-chip.active {
+        border-color: rgba(20, 95, 85, 0.3);
+        background: rgba(20, 95, 85, 0.12);
+      }
+
+      .recent-chip strong {
+        font-size: 13px;
+      }
+
+      .recent-chip .mini {
+        color: var(--muted);
+      }
+
+      .env-list-empty {
+        border: 1px dashed var(--line);
+        border-radius: 18px;
+        padding: 14px;
+        color: var(--muted);
+        background: rgba(255, 255, 255, 0.35);
+      }
+
+      .env-summary {
+        display: grid;
+        gap: 6px;
+        border: 1px solid rgba(20, 95, 85, 0.18);
+        border-radius: 18px;
+        background: linear-gradient(180deg, rgba(20, 95, 85, 0.1), rgba(255, 255, 255, 0.72));
+        padding: 10px 12px;
+      }
+
+      .env-summary-title {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+      }
+
+      .env-summary-grid {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 6px 10px;
+      }
+
+      .env-summary-grid .mini {
+        display: block;
+        font-size: 11px;
+      }
+
+      .env-summary-grid > div > div:last-child {
+        font-size: 12px;
+        line-height: 1.2;
+      }
+
+      @media (max-width: 900px) {
+        .env-summary-grid {
+          grid-template-columns: 1fr;
+        }
+      }
+
+      .pathbar {
+        display: none;
+      }
+
+      .entry {
+        cursor: pointer;
+        min-width: 0;
+      }
+
+      .entry.tree {
+        display: grid;
+        gap: 4px;
+        margin-bottom: 6px;
+        border: 0;
+        background: transparent;
+      }
+
+      .entry-row {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        min-width: 0;
+        width: 100%;
+        padding: 9px 10px;
+        border: 1px solid var(--line);
+        border-radius: 16px;
+        background: rgba(255, 255, 255, 0.55);
+      }
+
+      .entry-toggle {
+        width: 22px;
+        height: 22px;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        padding: 0;
+        border: 0;
+        background: transparent;
+        text-align: center;
+        color: var(--muted);
+        flex: 0 0 22px;
+        user-select: none;
+        cursor: pointer;
+      }
+
+      .entry-toggle:disabled {
+        cursor: default;
+        opacity: 0.75;
+      }
+
+      .entry-children {
+        display: grid;
+        gap: 8px;
+        margin-top: 6px;
+      }
+
+      .entry-row:hover {
+        border-color: rgba(20, 95, 85, 0.35);
+      }
+
+      .entry-name {
+        margin-bottom: 0;
+        display: inline-block;
+        min-width: 0;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        flex: 1 1 auto;
+      }
+
+      .entry-button {
+        border: 0;
+        background: transparent;
+        color: inherit;
+        font: inherit;
+        text-align: left;
+        padding: 0;
+        min-width: 0;
+        cursor: pointer;
+      }
+
+      .entry-icon {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        width: 18px;
+        height: 18px;
+        border-radius: 6px;
+        background: rgba(36, 33, 29, 0.07);
+        flex: 0 0 18px;
+        position: relative;
+      }
+
+      .entry-icon::before {
+        content: "";
+        display: block;
+        position: absolute;
+      }
+
+      .entry-icon.dir {
+        background: rgba(20, 95, 85, 0.12);
+      }
+
+      .entry-icon.dir::before {
+        width: 10px;
+        height: 7px;
+        left: 4px;
+        top: 7px;
+        border-radius: 2px;
+        background: var(--accent);
+      }
+
+      .entry-icon.dir::after {
+        content: "";
+        position: absolute;
+        width: 6px;
+        height: 3px;
+        left: 4px;
+        top: 4px;
+        border-radius: 2px 2px 0 0;
+        background: rgba(20, 95, 85, 0.82);
+      }
+
+      .entry-icon.file {
+        background: rgba(36, 33, 29, 0.06);
+      }
+
+      .entry-icon.file::before {
+        width: 8px;
+        height: 10px;
+        left: 5px;
+        top: 4px;
+        border-radius: 2px;
+        background: rgba(36, 33, 29, 0.5);
+      }
+
+      .entry-meta {
+        margin-left: auto;
+        min-width: 0;
+        max-width: 48px;
+        color: var(--muted);
+        font-size: 10px;
+        line-height: 1;
+        letter-spacing: 0.08em;
+        text-transform: uppercase;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        flex: 0 0 auto;
+      }
+
+      .editor-panel {
+        display: grid;
+        grid-template-rows: auto auto minmax(0, 1fr) 170px 180px;
+        gap: 12px;
+        min-height: 0;
+        flex: 1;
+      }
+
+      .loading-note {
+        color: var(--muted);
+        font-size: 12px;
+      }
+
+      .tabs-bar {
+        display: flex;
+        gap: 8px;
+        overflow: auto;
+        padding-bottom: 4px;
+      }
+
+      .tab-chip {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        border-radius: 999px;
+        border: 1px solid var(--line);
+        background: rgba(255, 255, 255, 0.65);
+        color: var(--text);
+        padding: 7px 12px;
+        cursor: pointer;
+        white-space: nowrap;
+        font-size: 13px;
+      }
+
+      .tab-chip.active {
+        border-color: rgba(20, 95, 85, 0.3);
+        background: rgba(20, 95, 85, 0.12);
+      }
+
+      .dirty-dot {
+        width: 8px;
+        height: 8px;
+        border-radius: 999px;
+        background: var(--warn);
+      }
+
+      .tab-close {
+        border: 0;
+        background: transparent;
+        color: var(--muted);
+        padding: 0;
+        cursor: pointer;
+        font-size: 14px;
+        line-height: 1;
+      }
+
+      .status-strip {
+        display: flex;
+        gap: 8px;
+        flex-wrap: wrap;
+      }
+
+      .pill {
+        border-radius: 999px;
+        padding: 7px 12px;
+        background: rgba(36, 33, 29, 0.08);
+        color: var(--muted);
+        font-size: 12px;
+      }
+
+      .current-file {
+        display: grid;
+        gap: 4px;
+      }
+
+      .current-file strong {
+        font-size: 15px;
+      }
+
+      #editor {
+        width: 100%;
+        min-height: 400px;
+        border: 1px solid var(--line);
+        border-radius: 18px;
+        overflow: hidden;
+      }
+
+      .diagnostics-panel {
+        border: 1px solid var(--line);
+        border-radius: 18px;
+        background: rgba(255, 255, 255, 0.65);
+        overflow: auto;
+        padding: 12px 14px;
+      }
+
+      .diagnostics-title {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        margin-bottom: 8px;
+      }
+
+      .diagnostics-title strong {
+        font-size: 14px;
+      }
+
+      .diagnostics-list {
+        display: grid;
+        gap: 8px;
+      }
+
+      .diagnostic-item {
+        border-radius: 14px;
+        padding: 10px 12px;
+        background: rgba(36, 33, 29, 0.05);
+        border: 1px solid rgba(36, 33, 29, 0.1);
+      }
+
+      .diagnostic-item.info {
+        background: rgba(20, 95, 85, 0.08);
+        border-color: rgba(20, 95, 85, 0.14);
+      }
+
+      .diagnostic-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        margin-bottom: 4px;
+        font-size: 12px;
+        color: var(--muted);
+      }
+
+      .diagnostic-message {
+        font-size: 13px;
+        line-height: 1.45;
+      }
+
+      .conflict-panel {
+        border: 1px solid rgba(180, 91, 48, 0.22);
+        border-radius: 18px;
+        background: rgba(180, 91, 48, 0.09);
+        padding: 12px 14px;
+        display: none;
+        gap: 10px;
+      }
+
+      .conflict-panel.visible {
+        display: grid;
+      }
+
+      .conflict-title {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+      }
+
+      .conflict-title strong {
+        font-size: 14px;
+      }
+
+      .conflict-actions {
+        display: flex;
+        gap: 8px;
+        flex-wrap: wrap;
+      }
+
+      .conflict-preview {
+        font-size: 12px;
+        color: var(--muted);
+        line-height: 1.45;
+        white-space: pre-wrap;
+        word-break: break-word;
+      }
+
+      .conflict-compare {
+        display: grid;
+        gap: 10px;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+
+      .conflict-column {
+        border: 1px solid rgba(36, 33, 29, 0.08);
+        border-radius: 14px;
+        background: rgba(255, 255, 255, 0.55);
+        padding: 10px 12px;
+        min-width: 0;
+      }
+
+      .conflict-column strong {
+        display: block;
+        margin-bottom: 6px;
+        font-size: 12px;
+      }
+
+      .conflict-code {
+        display: grid;
+        gap: 2px;
+        font-family: Consolas, "Cascadia Mono", monospace;
+        font-size: 12px;
+      }
+
+      .conflict-line {
+        display: grid;
+        grid-template-columns: 42px minmax(0, 1fr);
+        gap: 10px;
+        align-items: start;
+        border-radius: 10px;
+        padding: 3px 6px;
+      }
+
+      .conflict-line.changed {
+        background: rgba(180, 91, 48, 0.12);
+      }
+
+      .conflict-line-number {
+        color: var(--muted);
+        text-align: right;
+        user-select: none;
+      }
+
+      .conflict-line-text {
+        white-space: pre-wrap;
+        word-break: break-word;
+      }
+
+      @media (max-width: 900px) {
+        .conflict-compare {
+          grid-template-columns: 1fr;
+        }
+      }
+
+      pre {
+        margin: 0;
+        padding: 14px;
+        overflow: auto;
+        border-radius: 18px;
+        background: var(--code);
+        color: #f7f2e8;
+        font-size: 12px;
+        line-height: 1.45;
+      }
+
+      @media (max-width: 1160px) {
+        .workspace-grid {
+          grid-template-columns: 1fr;
+        }
+
+        .card-inner {
+          min-height: auto;
+        }
+      }
+      .plain-editor {
+        width: 100%;
+        height: 100%;
+        min-height: 400px;
+        border: 0;
+        outline: 0;
+        resize: none;
+        padding: 14px 16px;
+        background: #fffdf8;
+        color: var(--text);
+        font: 14px/1.5 Consolas, "Cascadia Mono", monospace;
+      }
+    </style>
+  </head>
+  <body>
+    <main class="shell">
+      <section class="hero">
+        <div class="eyebrow">Remote IDE Prototype</div>
+        <h1>Multi-server SSH workspace, remote editing, and Python intelligence</h1>
+        <div class="subtitle">
+          This slice turns the prototype into a real coding surface: import many SSH environments, switch to one click,
+          browse the remote workspace, edit files locally, save back through SSH, and talk to a remote
+          <code>pyright-langserver</code> for hover, completion, and go-to-definition.
+        </div>
+      </section>
+
+      <section class="layout">
+        <div class="card env-card">
+          <div class="card-inner">
+            <div class="toolbar">
+              <h2>Environments</h2>
+              <div class="toolbar-actions">
+                <button id="importButton">Import</button>
+                <button id="refreshStatusesButton" class="secondary">Refresh Status</button>
+              </div>
+            </div>
+            <div class="env-controls">
+              <div id="activeEnvSummary" class="env-summary"></div>
+              <input
+                id="envSearchInput"
+                class="env-search"
+                type="text"
+                placeholder="Search hosts, users, ports, or workspaces"
+              />
+              <div id="recentEnvList" class="recent-envs"></div>
+            </div>
+            <div id="envList" class="env-list"></div>
+          </div>
+        </div>
+
+        <div class="workspace-grid">
+          <div class="card workspace-card">
+            <div class="card-inner">
+              <div class="toolbar">
+                <h2>Remote Files</h2>
+                <div class="toolbar-actions">
+                  <button id="upButton" class="secondary">Up</button>
+                </div>
+              </div>
+              <div id="currentPath" class="pathbar">No environment selected</div>
+              <div id="explorer" class="explorer-list"></div>
+            </div>
+          </div>
+
+          <div class="card editor-card">
+            <div class="card-inner">
+              <div class="toolbar">
+                <h2>Editor</h2>
+                <div class="toolbar-actions">
+                  <button id="refreshButton" class="secondary">Refresh</button>
+                  <button id="bootstrapLspButton" class="secondary">Start LSP</button>
+                  <button id="saveButton">Save</button>
+                </div>
+              </div>
+              <div id="statusStrip" class="status-strip"></div>
+              <div class="editor-panel">
+                <div class="current-file">
+                  <strong id="currentFileLabel">No file open</strong>
+                  <div id="editorMeta" class="mini">Pick a file from the remote explorer.</div>
+                </div>
+                <div id="tabsBar" class="tabs-bar"></div>
+                <div id="conflictPanel" class="conflict-panel"></div>
+                <div id="editor"></div>
+                <div id="diagnosticsPanel" class="diagnostics-panel"></div>
+                <pre id="output">Ready. Import environments to begin.</pre>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <script>
+      const state = {
+        environments: [],
+        selectedId: null,
+        currentPath: null,
+        currentFilePath: null,
+        openTabs: [],
+        dirtyPaths: new Set(),
+        editor: null,
+        monaco: null,
+        models: new Map(),
+        fileMetadata: new Map(),
+        viewStates: new Map(),
+        cursorPositions: new Map(),
+        workspaceRoots: new Map(),
+        environmentViewStates: new Map(),
+        environmentSessions: new Map(),
+        changeTimers: new Map(),
+        diagnosticsTimers: new Map(),
+        sessionPersistTimer: null,
+        appStatus: null,
+        currentDiagnostics: [],
+        currentLspStatus: null,
+        lastIntelBackend: null,
+        lspStatusPoller: null,
+        lspRecoveryInFlight: false,
+        conflictState: null,
+        envSearchQuery: "",
+        envProbeStatus: new Map(),
+        preferredEnvironmentId: null,
+        editorRuntime: null,
+        monacoLoadPromise: null,
+        plainEditorEl: null,
+        monacoProvidersRegistered: false,
+        explorerEntries: new Map(),
+        expandedDirs: new Set(),
+        loadingDirs: new Set(),
+        definitionCache: new Map(),
+      };
+
+      const ENV_SESSION_STORAGE_KEY = "remote-ide.environment-sessions.v1";
+      const LAST_ENV_STORAGE_KEY = "remote-ide.last-selected-env.v1";
+
+      const envList = document.getElementById("envList");
+      const recentEnvList = document.getElementById("recentEnvList");
+      const envSearchInput = document.getElementById("envSearchInput");
+      const activeEnvSummary = document.getElementById("activeEnvSummary");
+      const explorer = document.getElementById("explorer");
+      const currentPath = document.getElementById("currentPath");
+      const output = document.getElementById("output");
+      const statusStrip = document.getElementById("statusStrip");
+      const currentFileLabel = document.getElementById("currentFileLabel");
+      const editorMeta = document.getElementById("editorMeta");
+      const tabsBar = document.getElementById("tabsBar");
+      const conflictPanel = document.getElementById("conflictPanel");
+      const saveButton = document.getElementById("saveButton");
+      const bootstrapLspButton = document.getElementById("bootstrapLspButton");
+      const diagnosticsPanel = document.getElementById("diagnosticsPanel");
+      const refreshStatusesButton = document.getElementById("refreshStatusesButton");
+      const editorContainer = document.getElementById("editor");
+      let monacoAmdRequire = null;
+
+      function createEmptySessionState() {
+        return {
+          currentPath: null,
+          openTabs: [],
+          currentFilePath: null,
+          cursorPositions: {},
+        };
+      }
+
+      function readStoredSessions() {
+        try {
+          const raw = window.localStorage.getItem(ENV_SESSION_STORAGE_KEY);
+          if (!raw) {
+            return new Map();
+          }
+          const parsed = JSON.parse(raw);
+          const sessions = parsed?.sessions;
+          if (!sessions || typeof sessions !== "object") {
+            return new Map();
+          }
+          return new Map(
+            Object.entries(sessions).map(([envId, value]) => [
+              envId,
+              {
+                ...createEmptySessionState(),
+                ...(value && typeof value === "object" ? value : {}),
+                openTabs: Array.isArray(value?.openTabs) ? value.openTabs : [],
+                cursorPositions:
+                  value?.cursorPositions && typeof value.cursorPositions === "object"
+                    ? value.cursorPositions
+                    : {},
+              },
+            ]),
+          );
+        } catch (_error) {
+          return new Map();
+        }
+      }
+
+      function persistStoredSessions() {
+        const sessions = {};
+        for (const [envId, value] of state.environmentSessions.entries()) {
+          sessions[envId] = {
+            currentPath: value.currentPath || null,
+            openTabs: [...new Set(value.openTabs || [])],
+            currentFilePath: value.currentFilePath || null,
+            cursorPositions: value.cursorPositions || {},
+          };
+        }
+        window.localStorage.setItem(ENV_SESSION_STORAGE_KEY, JSON.stringify({ sessions }));
+        if (state.selectedId) {
+          window.localStorage.setItem(LAST_ENV_STORAGE_KEY, state.selectedId);
+        }
+      }
+
+      async function loadStoredSessions() {
+        try {
+          const payload = await getJson("/api/sessions");
+          const sessions = payload?.sessions;
+          if (sessions && typeof sessions === "object") {
+            state.environmentSessions = new Map(
+              Object.entries(sessions).map(([envId, value]) => [
+                envId,
+                {
+                  ...createEmptySessionState(),
+                  ...(value && typeof value === "object" ? value : {}),
+                  openTabs: Array.isArray(value?.openTabs) ? value.openTabs : [],
+                  cursorPositions:
+                    value?.cursorPositions && typeof value.cursorPositions === "object"
+                      ? value.cursorPositions
+                      : {},
+                },
+              ]),
+            );
+          } else {
+            state.environmentSessions = new Map();
+          }
+          if (payload?.lastSelectedId) {
+            window.localStorage.setItem(LAST_ENV_STORAGE_KEY, payload.lastSelectedId);
+          }
+          persistStoredSessions();
+        } catch (_error) {
+          state.environmentSessions = readStoredSessions();
+        }
+      }
+
+      async function flushSelectedEnvironmentSession() {
+        if (!state.selectedId) {
+          return;
+        }
+        const session = state.environmentSessions.get(state.selectedId);
+        if (!session) {
+          return;
+        }
+        await putJson(`/api/environments/${encodeURIComponent(state.selectedId)}/session`, {
+          session,
+        });
+      }
+
+      function scheduleSelectedEnvironmentSessionPersist() {
+        if (state.sessionPersistTimer) {
+          clearTimeout(state.sessionPersistTimer);
+        }
+        state.sessionPersistTimer = window.setTimeout(() => {
+          state.sessionPersistTimer = null;
+          void flushSelectedEnvironmentSession().catch((error) => {
+            log("Session persist failed", { message: String(error) });
+          });
+        }, 250);
+      }
+
+      function snapshotCurrentCursorPosition() {
+        if (!state.editor || !state.currentFilePath) {
+          return;
+        }
+        const position = state.editor.getPosition();
+        if (!position) {
+          return;
+        }
+        state.cursorPositions.set(state.currentFilePath, {
+          line: position.lineNumber,
+          column: position.column,
+        });
+      }
+
+      function buildCurrentEnvironmentSession() {
+        const cursorPositions = {};
+        for (const [path, position] of state.cursorPositions.entries()) {
+          cursorPositions[path] = position;
+        }
+        return {
+          currentPath: state.currentPath,
+          openTabs: [...state.openTabs],
+          currentFilePath: state.currentFilePath,
+          cursorPositions,
+        };
+      }
+
+      function persistSelectedEnvironmentSession() {
+        if (!state.selectedId) {
+          return;
+        }
+        snapshotCurrentCursorPosition();
+        state.environmentSessions.set(state.selectedId, buildCurrentEnvironmentSession());
+        persistStoredSessions();
+        scheduleSelectedEnvironmentSessionPersist();
+      }
+
+      function getEnvironmentSession(envId, fallbackPath = null) {
+        const existing = state.environmentSessions.get(envId);
+        if (existing) {
+          return {
+            ...createEmptySessionState(),
+            ...existing,
+            currentPath: existing.currentPath || fallbackPath,
+            openTabs: Array.isArray(existing.openTabs) ? existing.openTabs : [],
+            cursorPositions: existing.cursorPositions || {},
+          };
+        }
+        return {
+          ...createEmptySessionState(),
+          currentPath: fallbackPath,
+        };
+      }
+
+      function stashCurrentEnvironmentViewState(envId = state.selectedId) {
+        if (!envId) {
+          return;
+        }
+        rememberCurrentViewState();
+        const viewStateEntries = {};
+        for (const [path, value] of state.viewStates.entries()) {
+          viewStateEntries[path] = value;
+        }
+        state.environmentViewStates.set(envId, viewStateEntries);
+      }
+
+      function restoreEnvironmentViewState(envId) {
+        state.viewStates.clear();
+        const viewStates = state.environmentViewStates.get(envId);
+        if (!viewStates || typeof viewStates !== "object") {
+          return;
+        }
+        for (const [path, value] of Object.entries(viewStates)) {
+          state.viewStates.set(path, value);
+        }
+      }
+
+      function log(message, payload) {
+        if (payload === undefined) {
+          output.textContent = String(message);
+          return;
+        }
+        output.textContent = `${message}\n\n${JSON.stringify(payload, null, 2)}`;
+      }
+
+      function environmentSearchText(env) {
+        return [
+          env.hostAlias,
+          env.hostName,
+          String(env.port ?? ""),
+          env.user,
+          env.defaultWorkspacePath,
+          env.authMode,
+        ]
+          .filter(Boolean)
+          .join(" ")
+          .toLowerCase();
+      }
+
+      function getFilteredEnvironments() {
+        const query = state.envSearchQuery.trim().toLowerCase();
+        const environments = [...state.environments].sort((a, b) => {
+          const timeA = a.lastUsedAt ? new Date(a.lastUsedAt).getTime() : 0;
+          const timeB = b.lastUsedAt ? new Date(b.lastUsedAt).getTime() : 0;
+          if (timeA !== timeB) {
+            return timeB - timeA;
+          }
+          return String(a.hostAlias || "").localeCompare(String(b.hostAlias || ""));
+        });
+        if (!query) {
+          return environments;
+        }
+        return environments.filter((env) => environmentSearchText(env).includes(query));
+      }
+
+      function getRecentEnvironments(limit = 5) {
+        return [...state.environments]
+          .filter((env) => env.lastUsedAt || env.id === state.selectedId || state.environmentSessions.has(env.id))
+          .sort((a, b) => {
+            const timeA = a.lastUsedAt ? new Date(a.lastUsedAt).getTime() : 0;
+            const timeB = b.lastUsedAt ? new Date(b.lastUsedAt).getTime() : 0;
+            if (timeA !== timeB) {
+              return timeB - timeA;
+            }
+            if (a.id === state.selectedId) {
+              return -1;
+            }
+            if (b.id === state.selectedId) {
+              return 1;
+            }
+            return String(a.hostAlias || "").localeCompare(String(b.hostAlias || ""));
+          })
+          .slice(0, limit);
+      }
+
+      function formatProbeAge(checkedAt) {
+        if (!checkedAt) {
+          return "never checked";
+        }
+        const ageMs = Date.now() - new Date(checkedAt).getTime();
+        if (ageMs < 60_000) {
+          return "just now";
+        }
+        const minutes = Math.round(ageMs / 60_000);
+        if (minutes < 60) {
+          return `${minutes}m ago`;
+        }
+        const hours = Math.round(minutes / 60);
+        if (hours < 24) {
+          return `${hours}h ago`;
+        }
+        const days = Math.round(hours / 24);
+        return `${days}d ago`;
+      }
+
+      function getProbePresentation(envId) {
+        const probe = state.envProbeStatus.get(envId);
+        if (!probe) {
+          return {
+            label: "status: unchecked",
+            className: "status-badge",
+            detail: "not probed yet",
+          };
+        }
+        if (probe.state === "probing") {
+          return {
+            label: "status: probing",
+            className: "status-badge probing",
+            detail: "checking ssh reachability",
+          };
+        }
+        if (probe.state === "online") {
+          return {
+            label: "status: online",
+            className: "status-badge online",
+            detail: `ssh ok ${formatProbeAge(probe.checkedAt)}`,
+          };
+        }
+        return {
+          label: "status: offline",
+          className: "status-badge offline",
+          detail: probe.message || `last failed ${formatProbeAge(probe.checkedAt)}`,
+        };
+      }
+
+      function renderActiveEnvironmentSummary() {
+        const selected = state.environments.find((env) => env.id === state.selectedId);
+        const preferred = state.environments.find((env) => env.id === state.preferredEnvironmentId);
+        const summaryEnv = selected || preferred || null;
+        if (!summaryEnv) {
+          activeEnvSummary.innerHTML = `
+            <div class="env-summary-title">
+              <strong>No active environment</strong>
+            </div>
+            <div class="mini">Pick a server from the list to load files and Python intelligence.</div>
+          `;
+          return;
+        }
+        const isConnected = Boolean(selected);
+        const probeStatus = getProbePresentation(summaryEnv.id);
+        const resumeSession = getEnvironmentSession(summaryEnv.id, summaryEnv.defaultWorkspacePath || null);
+        const workspaceRoot = isConnected && state.currentFilePath ? state.workspaceRoots.get(state.currentFilePath) : null;
+        const lspLabel = isConnected && state.currentLspStatus
+          ? `${state.currentLspStatus.connected ? "connected" : "idle"} / ${
+              state.currentLspStatus.initialized ? "ready" : "starting"
+            }`
+          : "not connected";
+        const titleLabel = isConnected ? summaryEnv.hostAlias : `Last environment: ${summaryEnv.hostAlias}`;
+        activeEnvSummary.innerHTML = `
+          <div class="env-summary-title">
+            <strong>${escapeHtml(titleLabel)}</strong>
+            <span class="${probeStatus.className}">${escapeHtml(isConnected ? probeStatus.label : "status: idle")}</span>
+          </div>
+          <div class="env-summary-grid">
+            <div>
+              <span class="mini">host</span>
+              <div>${escapeHtml(summaryEnv.hostName)}:${summaryEnv.port}</div>
+            </div>
+            <div>
+              <span class="mini">user</span>
+              <div>${escapeHtml(summaryEnv.user || "unknown")}</div>
+            </div>
+            <div>
+              <span class="mini">workspace</span>
+              <div>${escapeHtml(summaryEnv.defaultWorkspacePath || "(missing)")}</div>
+            </div>
+            <div>
+              <span class="mini">current dir</span>
+              <div>${escapeHtml(isConnected ? state.currentPath || resumeSession.currentPath || "(not loaded)" : resumeSession.currentPath || "(not loaded)")}</div>
+            </div>
+            <div>
+              <span class="mini">resume</span>
+              <div>${escapeHtml(resumeSession.currentFilePath || "(no file)")}</div>
+            </div>
+            <div>
+              <span class="mini">lsp</span>
+              <div>${escapeHtml(lspLabel)}</div>
+            </div>
+            <div>
+              <span class="mini">analysis root</span>
+              <div>${escapeHtml(workspaceRoot || "(not resolved)")}</div>
+            </div>
+            <div>
+              <span class="mini">probe</span>
+              <div>${escapeHtml(isConnected ? probeStatus.detail : "Connect explicitly to start probing and loading files.")}</div>
+            </div>
+          </div>
+        `;
+      }
+
+      async function probeEnvironmentStatus(env, options = {}) {
+        if (!env?.id) {
+          return null;
+        }
+        const existing = state.envProbeStatus.get(env.id);
+        if (existing?.state === "probing") {
+          return null;
+        }
+        state.envProbeStatus.set(env.id, {
+          state: "probing",
+          checkedAt: existing?.checkedAt || null,
+          message: existing?.message || "",
+        });
+        renderEnvironments();
+        try {
+          const probe = await getJson(`/api/environments/${encodeURIComponent(env.id)}/probe`);
+          const online = Boolean(probe?.tcp?.ok && probe?.ssh?.ok);
+          state.envProbeStatus.set(env.id, {
+            state: online ? "online" : "offline",
+            checkedAt: new Date().toISOString(),
+            message: probe?.ssh?.message || probe?.tcp?.message || "",
+            payload: probe,
+          });
+          if (!options.quiet) {
+            log("Probe result", probe);
+          }
+          return probe;
+        } catch (error) {
+          state.envProbeStatus.set(env.id, {
+            state: "offline",
+            checkedAt: new Date().toISOString(),
+            message: String(error),
+          });
+          if (!options.quiet) {
+            log("Probe failed", { hostAlias: env.hostAlias, message: String(error) });
+          }
+          return null;
+        } finally {
+          renderEnvironments();
+        }
+      }
+
+      async function warmRecentEnvironmentStatuses() {
+        const recentTargets = getRecentEnvironments(3).filter((env) => {
+          const probe = state.envProbeStatus.get(env.id);
+          if (!probe?.checkedAt) {
+            return true;
+          }
+          const ageMs = Date.now() - new Date(probe.checkedAt).getTime();
+          return ageMs > 5 * 60_000;
+        });
+        for (const env of recentTargets) {
+          await probeEnvironmentStatus(env, { quiet: true });
+        }
+      }
+
+      async function refreshEnvironmentStatuses(scope = "recent") {
+        const targets =
+          scope === "all" ? [...state.environments] : getRecentEnvironments(Math.max(3, state.environments.length ? 5 : 3));
+        if (!targets.length) {
+          return;
+        }
+        log(`Refreshing ${scope === "all" ? "all" : "recent"} environment statuses...`);
+        for (const env of targets) {
+          await probeEnvironmentStatus(env, { quiet: true });
+        }
+        log("Environment status refresh complete", {
+          scope,
+          refreshed: targets.map((env) => env.hostAlias),
+        });
+      }
+
+      async function switchRecentEnvironmentByOffset(offset) {
+        const recents = getRecentEnvironments();
+        if (!recents.length) {
+          return;
+        }
+        const currentIndex = recents.findIndex((env) => env.id === state.selectedId);
+        const safeIndex = currentIndex >= 0 ? currentIndex : 0;
+        const nextIndex = (safeIndex + offset + recents.length) % recents.length;
+        await switchEnvironment(recents[nextIndex]);
+      }
+
+      class ApiError extends Error {
+        constructor(message, status, payload) {
+          super(message);
+          this.name = "ApiError";
+          this.status = status;
+          this.payload = payload;
+        }
+      }
+
+      async function getJson(url, options) {
+        const response = await fetch(url, options);
+        if (!response.ok) {
+          const text = await response.text();
+          let payload = null;
+          try {
+            payload = JSON.parse(text);
+          } catch (_error) {
+            payload = null;
+          }
+          throw new ApiError(payload?.message || text || `request failed with ${response.status}`, response.status, payload);
+        }
+        return response.json();
+      }
+
+      async function postJson(url, body) {
+        return getJson(url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        });
+      }
+
+      async function putJson(url, body) {
+        return getJson(url, {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        });
+      }
+
+      function isRecoverableLspApiError(error) {
+        if (!(error instanceof ApiError)) {
+          return false;
+        }
+        const message = String(error.message || "");
+        return /manual reset requested|manual transport drop requested|remote lsp stream closed|remote lsp stream is not available|remote lsp client closed|transport dropped/i.test(
+          message,
+        );
+      }
+
+      function remoteUri(path) {
+        return `file://${path}`;
+      }
+
+      function guessLanguage(path) {
+        if (path.endsWith(".py")) return "python";
+        if (path.endsWith(".js")) return "javascript";
+        if (path.endsWith(".ts")) return "typescript";
+        if (path.endsWith(".json")) return "json";
+        if (path.endsWith(".md")) return "markdown";
+        if (path.endsWith(".sh")) return "shell";
+        return "plaintext";
+      }
+
+      function escapeHtml(value) {
+        return value
+          .replaceAll("&", "&amp;")
+          .replaceAll("<", "&lt;")
+          .replaceAll(">", "&gt;")
+          .replaceAll('"', "&quot;")
+          .replaceAll("'", "&#39;");
+      }
+
+      function offsetToLineColumn(text, offset) {
+        const safeOffset = Math.max(0, Math.min(offset, text.length));
+        const chunk = text.slice(0, safeOffset);
+        const lines = chunk.split("\n");
+        return {
+          lineNumber: lines.length,
+          column: (lines[lines.length - 1] || "").length + 1,
+        };
+      }
+
+      function lineColumnToOffset(text, lineNumber, column) {
+        const lines = text.split("\n");
+        const safeLine = Math.max(1, Math.min(lineNumber, lines.length));
+        let offset = 0;
+        for (let index = 0; index < safeLine - 1; index += 1) {
+          offset += lines[index].length + 1;
+        }
+        return offset + Math.max(0, Math.min(column - 1, lines[safeLine - 1].length));
+      }
+
+      function makeDefinitionCacheKey(path, content, line, character) {
+        return `${path}::${line}::${character}::${content.length}::${content.slice(Math.max(0, lineColumnToOffset(content, line + 1, character + 1) - 24), Math.min(content.length, lineColumnToOffset(content, line + 1, character + 1) + 24))}`;
+      }
+
+      function createPlainModel(path, content) {
+        const listeners = new Set();
+        let value = String(content ?? "");
+        return {
+          uri: { path },
+          getValue() {
+            return value;
+          },
+          setValue(nextValue) {
+            value = String(nextValue ?? "");
+            if (state.currentFilePath === path && state.plainEditorEl && state.plainEditorEl.value !== value) {
+              state.plainEditorEl.value = value;
+            }
+            for (const listener of listeners) {
+              listener();
+            }
+          },
+          onDidChangeContent(listener) {
+            listeners.add(listener);
+            return {
+              dispose() {
+                listeners.delete(listener);
+              },
+            };
+          },
+          dispose() {
+            listeners.clear();
+          },
+        };
+      }
+
+      function createPlainEditor() {
+        if (state.editorRuntime === "plain" && state.editor) {
+          return state.editor;
+        }
+        if (state.editorRuntime === "monaco" && state.editor) {
+          return state.editor;
+        }
+        editorContainer.innerHTML = "";
+        const textarea = document.createElement("textarea");
+        textarea.className = "plain-editor";
+        textarea.spellcheck = false;
+        textarea.placeholder = "Open a file from Remote Files.";
+        editorContainer.appendChild(textarea);
+        state.plainEditorEl = textarea;
+        let currentModel = null;
+        const cursorListeners = new Set();
+        const emitCursor = () => {
+          for (const listener of cursorListeners) {
+            listener();
+          }
+        };
+        textarea.addEventListener("click", emitCursor);
+        textarea.addEventListener("keyup", emitCursor);
+        textarea.addEventListener("input", () => {
+          if (currentModel && currentModel.getValue() !== textarea.value) {
+            currentModel.setValue(textarea.value);
+          }
+          emitCursor();
+        });
+        state.editor = {
+          setModel(model) {
+            currentModel = model;
+            textarea.value = model ? model.getValue() : "";
+          },
+          getModel() {
+            return currentModel;
+          },
+          saveViewState() {
+            return {
+              selectionStart: textarea.selectionStart,
+              selectionEnd: textarea.selectionEnd,
+              scrollTop: textarea.scrollTop,
+              scrollLeft: textarea.scrollLeft,
+            };
+          },
+          restoreViewState(viewState) {
+            if (!viewState) {
+              return;
+            }
+            textarea.selectionStart = viewState.selectionStart ?? 0;
+            textarea.selectionEnd = viewState.selectionEnd ?? textarea.selectionStart;
+            textarea.scrollTop = viewState.scrollTop ?? 0;
+            textarea.scrollLeft = viewState.scrollLeft ?? 0;
+          },
+          layout() {},
+          focus() {
+            textarea.focus();
+          },
+          onDidChangeCursorPosition(listener) {
+            cursorListeners.add(listener);
+            return {
+              dispose() {
+                cursorListeners.delete(listener);
+              },
+            };
+          },
+          getPosition() {
+            return offsetToLineColumn(textarea.value, textarea.selectionStart ?? 0);
+          },
+          setPosition(position) {
+            const offset = lineColumnToOffset(textarea.value, position.lineNumber, position.column);
+            textarea.selectionStart = offset;
+            textarea.selectionEnd = offset;
+          },
+          revealPositionInCenter(position) {
+            const offset = lineColumnToOffset(textarea.value, position.lineNumber, position.column);
+            textarea.selectionStart = offset;
+            textarea.selectionEnd = offset;
+          },
+        };
+        state.editorRuntime = "plain";
+        saveButton.disabled = false;
+        bootstrapLspButton.disabled = false;
+        state.editor.onDidChangeCursorPosition(() => {
+          snapshotCurrentCursorPosition();
+          persistSelectedEnvironmentSession();
+        });
+        return state.editor;
+      }
+
+      function attachEditorCursorTracking() {
+        state.editor.onDidChangeCursorPosition(() => {
+          snapshotCurrentCursorPosition();
+          persistSelectedEnvironmentSession();
+        });
+      }
+
+      function mountMonacoEditor() {
+        if (!state.monaco) {
+          return null;
+        }
+        const currentPath = state.currentFilePath;
+        const currentPosition = state.editor?.getPosition?.() || null;
+        if (state.editorRuntime !== "monaco") {
+          for (const [path, modelState] of state.models.entries()) {
+            const text = modelState.model.getValue();
+            modelState.listener.dispose();
+            modelState.model.dispose?.();
+            const monacoModel = state.monaco.editor.createModel(
+              text,
+              guessLanguage(path),
+              state.monaco.Uri.parse(remoteUri(path)),
+            );
+            const listener = attachModelListeners(path, monacoModel);
+            state.models.set(path, { model: monacoModel, listener });
+          }
+        }
+        editorContainer.innerHTML = "";
+        state.editor = state.monaco.editor.create(editorContainer, {
+          value: "",
+          language: "python",
+          automaticLayout: true,
+          theme: "vs",
+          minimap: { enabled: false },
+          fontSize: 14,
+          smoothScrolling: true,
+          roundedSelection: false,
+          scrollBeyondLastLine: false,
+        });
+        attachEditorCursorTracking();
+        state.editorRuntime = "monaco";
+        state.plainEditorEl = null;
+        if (currentPath && state.models.has(currentPath)) {
+          state.editor.setModel(state.models.get(currentPath).model);
+          if (currentPosition?.lineNumber) {
+            focusEditorLocation(currentPosition.lineNumber, currentPosition.column || 1);
+          }
+        } else {
+          state.editor.setModel(null);
+        }
+        saveButton.disabled = false;
+        bootstrapLspButton.disabled = false;
+        renderTabs();
+        renderDiagnostics();
+        if (currentPath) {
+          updateEditorMeta(currentPath);
+        }
+        if (state.appStatus) {
+          renderStatusPills(state.appStatus);
+        } else {
+          renderActiveEnvironmentSummary();
+        }
+        log("Monaco editor mounted", {
+          current_path: currentPath || null,
+          open_tabs: [...state.openTabs],
+        });
+        return state.editor;
+      }
+
+      async function prewarmMonaco(retryDelayMs = 10000) {
+        const monaco = await ensureMonaco();
+        if (monaco) {
+          return monaco;
+        }
+        window.setTimeout(() => {
+          void prewarmMonaco(retryDelayMs);
+        }, retryDelayMs);
+        return null;
+      }
+
+      function renderStatusPills(status) {
+        state.appStatus = status;
+        statusStrip.innerHTML = "";
+        const rows = [
+          `config: ${status.configPath}`,
+          `config exists: ${status.configExists ? "yes" : "no"}`,
+          `registry: ${status.registryPath}`,
+          `active env: ${state.selectedId || "idle"}`,
+        ];
+        if (state.selectedId && state.currentLspStatus) {
+          rows.push(`lsp: ${state.currentLspStatus.connected ? "connected" : "idle"}`);
+          rows.push(`analysis: ${state.currentLspStatus.initialized ? "ready" : "starting"}`);
+          rows.push(`backend: ${state.lastIntelBackend || "waiting"}`);
+          rows.push(`diagnostics: ${state.currentDiagnostics.length}`);
+          if (state.lspRecoveryInFlight) {
+            rows.push("reconnect: retrying");
+          }
+        }
+        for (const row of rows) {
+          const pill = document.createElement("div");
+          pill.className = "pill";
+          pill.textContent = row;
+          statusStrip.appendChild(pill);
+        }
+        renderActiveEnvironmentSummary();
+      }
+
+      function diagnosticSeverityLabel(severity) {
+        if (severity === 1) return "error";
+        if (severity === 2) return "warning";
+        if (severity === 3) return "info";
+        if (severity === 4) return "hint";
+        return "info";
+      }
+
+      function renderDiagnostics() {
+        const diagnosticsBackendLabel =
+          state.lastIntelBackend || (state.currentLspStatus?.initialized ? "pyright" : "idle");
+        if (!state.currentFilePath) {
+          diagnosticsPanel.innerHTML = '<div class="muted">Open a file to see diagnostics.</div>';
+          return;
+        }
+        if (!state.currentDiagnostics.length) {
+          diagnosticsPanel.innerHTML = `
+            <div class="diagnostics-title">
+              <strong>Diagnostics</strong>
+              <span class="mini">${diagnosticsBackendLabel}</span>
+            </div>
+            <div class="muted">No diagnostics for the current file.</div>
+          `;
+          return;
+        }
+        diagnosticsPanel.innerHTML = `
+          <div class="diagnostics-title">
+            <strong>Diagnostics</strong>
+            <span class="mini">${state.currentDiagnostics.length} item(s)</span>
+          </div>
+          <div id="diagnosticsList" class="diagnostics-list"></div>
+        `;
+        const list = document.getElementById("diagnosticsList");
+        for (const item of state.currentDiagnostics) {
+          const wrapper = document.createElement("div");
+          const severityLabel = diagnosticSeverityLabel(item.severity);
+          wrapper.className = `diagnostic-item ${severityLabel === "info" || severityLabel === "hint" ? "info" : ""}`;
+          wrapper.innerHTML = `
+            <div class="diagnostic-head">
+              <span>${severityLabel}</span>
+              <span>L${item.range.start.line + 1}:C${item.range.start.character + 1}</span>
+            </div>
+            <div class="diagnostic-message">${escapeHtml(item.message)}</div>
+          `;
+          wrapper.onclick = () => {
+            focusEditorLocation(item.range.start.line + 1, item.range.start.character + 1);
+          };
+          list.appendChild(wrapper);
+        }
+      }
+
+      function clearConflictState() {
+        state.conflictState = null;
+        conflictPanel.className = "conflict-panel";
+        conflictPanel.innerHTML = "";
+      }
+
+      function buildConflictColumnHtml(content, otherContent) {
+        const lines = String(content || "").split(/\r?\n/).slice(0, 12);
+        const otherLines = String(otherContent || "").split(/\r?\n/).slice(0, 12);
+        if (!lines.length || (lines.length === 1 && lines[0] === "")) {
+          return '<div class="conflict-preview">(empty file)</div>';
+        }
+        return `
+          <div class="conflict-code">
+            ${lines
+              .map((line, index) => {
+                const changed = line !== (otherLines[index] ?? "");
+                return `
+                  <div class="conflict-line ${changed ? "changed" : ""}">
+                    <span class="conflict-line-number">${index + 1}</span>
+                    <span class="conflict-line-text">${escapeHtml(line || " ")}</span>
+                  </div>
+                `;
+              })
+              .join("")}
+          </div>
+        `;
+      }
+
+      function renderConflictState() {
+        if (!state.conflictState) {
+          clearConflictState();
+          return;
+        }
+        const localPreviewHtml = buildConflictColumnHtml(
+          state.conflictState.localContent || "",
+          state.conflictState.remoteContent || "",
+        );
+        const remotePreviewHtml = buildConflictColumnHtml(
+          state.conflictState.remoteContent || "",
+          state.conflictState.localContent || "",
+        );
+        conflictPanel.className = "conflict-panel visible";
+        conflictPanel.innerHTML = `
+          <div class="conflict-title">
+            <strong>Remote Save Conflict</strong>
+            <span class="mini">${escapeHtml(state.conflictState.path)}</span>
+          </div>
+          <div class="mini">The remote file changed after you opened it. Choose how to continue.</div>
+          <div class="conflict-actions">
+            <button id="reloadConflictButton" class="secondary">Reload Remote</button>
+            <button id="overwriteConflictButton">Overwrite Remote</button>
+            <button id="dismissConflictButton" class="secondary">Keep Local</button>
+          </div>
+          <div class="conflict-compare">
+            <div class="conflict-column">
+              <strong>Local Unsaved</strong>
+              ${localPreviewHtml}
+            </div>
+            <div class="conflict-column">
+              <strong>Remote Latest</strong>
+              ${remotePreviewHtml}
+            </div>
+          </div>
+        `;
+        document.getElementById("reloadConflictButton").onclick = reloadConflictVersion;
+        document.getElementById("overwriteConflictButton").onclick = overwriteConflictVersion;
+        document.getElementById("dismissConflictButton").onclick = dismissConflictState;
+      }
+
+      function dismissConflictState() {
+        log("Kept local edits after conflict", { path: state.conflictState?.path || state.currentFilePath });
+        clearConflictState();
+      }
+
+      function reloadConflictVersion() {
+        if (!state.conflictState || !state.models.has(state.conflictState.path)) {
+          clearConflictState();
+          return;
+        }
+        const modelState = state.models.get(state.conflictState.path);
+        state.fileMetadata.set(state.conflictState.path, state.conflictState.metadata || null);
+        modelState.model.setValue(state.conflictState.remoteContent || "");
+        state.dirtyPaths.delete(state.conflictState.path);
+        renderTabs();
+        updateEditorMeta(state.conflictState.path);
+        clearConflictState();
+        log("Reloaded remote file after conflict", { path: state.currentFilePath });
+      }
+
+      async function overwriteConflictVersion() {
+        if (!state.conflictState || !state.models.has(state.conflictState.path)) {
+          clearConflictState();
+          return;
+        }
+        const modelState = state.models.get(state.conflictState.path);
+        const payload = await saveRemoteFile(state.conflictState.path, modelState.model.getValue(), { force: true });
+        clearConflictState();
+        log("Forced remote overwrite after conflict", payload);
+      }
+
+      function setCurrentDiagnostics(path, diagnostics) {
+        if (state.currentFilePath === path) {
+          state.currentDiagnostics = diagnostics;
+          renderDiagnostics();
+          if (state.appStatus) {
+            renderStatusPills(state.appStatus);
+          }
+        }
+      }
+
+      async function openDocumentInLsp(path, content, options = {}) {
+        try {
+          return await postJson(`/api/environments/${encodeURIComponent(state.selectedId)}/lsp/open`, {
+            path,
+            content,
+            languageId: guessLanguage(path),
+          });
+        } catch (error) {
+          if (!options.allowRecovery || !isRecoverableLspApiError(error)) {
+            throw error;
+          }
+          await bootstrapLsp({ quiet: true, recovery: true });
+          return postJson(`/api/environments/${encodeURIComponent(state.selectedId)}/lsp/open`, {
+            path,
+            content,
+            languageId: guessLanguage(path),
+          });
+        }
+      }
+
+      async function refreshLspStatus() {
+        if (!state.selectedId) {
+          state.currentLspStatus = null;
+          return;
+        }
+        const query = new URLSearchParams();
+        if (state.currentFilePath) {
+          query.set("path", state.currentFilePath);
+          const workspaceRoot = state.workspaceRoots.get(state.currentFilePath);
+          if (workspaceRoot) {
+            query.set("workspacePath", workspaceRoot);
+          }
+        }
+        const suffix = query.toString() ? `?${query.toString()}` : "";
+        try {
+          const payload = await getJson(
+            `/api/environments/${encodeURIComponent(state.selectedId)}/lsp/status${suffix}`,
+          );
+          state.currentLspStatus = payload.status || null;
+          if (payload.status?.connected && payload.status?.initialized) {
+            state.lspRecoveryInFlight = false;
+          }
+          if (!state.lastIntelBackend && payload.status?.initialized) {
+            state.lastIntelBackend = "pyright";
+          }
+          if (state.currentFilePath && Array.isArray(payload.diagnostics)) {
+            setCurrentDiagnostics(state.currentFilePath, payload.diagnostics);
+          } else {
+            renderDiagnostics();
+          }
+          if (
+            state.selectedId &&
+            state.currentFilePath &&
+            !state.lspRecoveryInFlight &&
+            payload.status &&
+            (!payload.status.connected || !payload.status.initialized)
+          ) {
+            void autoRecoverLsp();
+          }
+        } catch (error) {
+          state.currentLspStatus = {
+            connected: false,
+            initialized: false,
+            lastError: String(error),
+          };
+          renderDiagnostics();
+          if (state.selectedId && state.currentFilePath && !state.lspRecoveryInFlight) {
+            void autoRecoverLsp();
+          }
+        }
+        if (state.appStatus) {
+          renderStatusPills(state.appStatus);
+        } else {
+          renderActiveEnvironmentSummary();
+        }
+      }
+
+      async function autoRecoverLsp() {
+        if (!state.selectedId || state.lspRecoveryInFlight) {
+          return;
+        }
+        state.lspRecoveryInFlight = true;
+        if (state.appStatus) {
+          renderStatusPills(state.appStatus);
+        }
+        try {
+          await bootstrapLsp({ quiet: true, recovery: true });
+          if (state.currentFilePath) {
+            const modelState = state.models.get(state.currentFilePath);
+            if (modelState) {
+              const reopen = await postJson(
+                `/api/environments/${encodeURIComponent(state.selectedId)}/lsp/open`,
+                {
+                  path: state.currentFilePath,
+                  content: modelState.model.getValue(),
+                  languageId: guessLanguage(state.currentFilePath),
+                },
+              );
+              state.currentLspStatus = reopen.status || state.currentLspStatus;
+              state.lastIntelBackend = "pyright";
+              setCurrentDiagnostics(state.currentFilePath, reopen.diagnostics || []);
+            }
+            await refreshLspStatus();
+          }
+        } catch (error) {
+          log("Automatic LSP recovery failed", { message: String(error) });
+        } finally {
+          state.lspRecoveryInFlight = false;
+          if (state.appStatus) {
+            renderStatusPills(state.appStatus);
+          }
+        }
+      }
+
+      function startLspStatusPolling() {
+        if (state.lspStatusPoller) {
+          clearInterval(state.lspStatusPoller);
+        }
+        state.lspStatusPoller = window.setInterval(() => {
+          void refreshLspStatus();
+        }, 5000);
+      }
+
+      async function restoreEnvironmentSession(env) {
+        const session = getEnvironmentSession(env.id, env.defaultWorkspacePath || null);
+        state.currentPath = session.currentPath || env.defaultWorkspacePath || null;
+        state.cursorPositions = new Map(Object.entries(session.cursorPositions || {}));
+        restoreEnvironmentViewState(env.id);
+        await loadDirectory();
+        if (!session.openTabs.length) {
+          renderTabs();
+          renderDiagnostics();
+          await refreshLspStatus();
+          return;
+        }
+        for (const path of session.openTabs) {
+          try {
+            const position = session.cursorPositions?.[path];
+            await openRemoteFile(path, {
+              quiet: true,
+              line: position?.line,
+              column: position?.column,
+            });
+          } catch (error) {
+            if (!isRecoverableLspApiError(error)) {
+              log("Session restore skipped one file", { path, message: String(error) });
+            }
+          }
+        }
+        const activePath = session.currentFilePath && session.openTabs.includes(session.currentFilePath)
+          ? session.currentFilePath
+          : session.openTabs[session.openTabs.length - 1];
+        if (activePath) {
+          await activateOpenTab(activePath);
+          const activePosition = session.cursorPositions?.[activePath];
+          if (activePosition) {
+            focusEditorLocation(activePosition.line, activePosition.column);
+          }
+        }
+        renderDiagnostics();
+        await refreshLspStatus();
+      }
+
+      async function switchEnvironment(env, options = {}) {
+        if (!env?.id) {
+          return;
+        }
+        if (state.selectedId === env.id && !options.force) {
+          return;
+        }
+        const dirtyDecision = await resolveDirtySwitchDecision();
+        if (dirtyDecision === "cancel") {
+          log("Environment switch cancelled", { target: env.hostAlias });
+          return;
+        }
+        const previousSelectedId = state.selectedId;
+        if (state.selectedId) {
+          persistSelectedEnvironmentSession();
+        }
+        const result = await postJson(`/api/environments/${encodeURIComponent(env.id)}/select`, {});
+        resetEditorWorkspaceState(previousSelectedId);
+        state.selectedId = result.selected.id;
+        window.localStorage.setItem(LAST_ENV_STORAGE_KEY, state.selectedId);
+        const restoredSession = getEnvironmentSession(
+          result.selected.id,
+          result.selected.defaultWorkspacePath || null,
+        );
+        state.currentPath = restoredSession.currentPath || result.selected.defaultWorkspacePath || null;
+        log("Selected environment", result.selected);
+        await refreshEnvironments({ warmStatuses: false });
+        void probeEnvironmentStatus(result.selected, { quiet: true });
+        await bootstrapLsp();
+        await restoreEnvironmentSession(result.selected);
+        persistSelectedEnvironmentSession();
+      }
+
+      async function resolveDirtySwitchDecision() {
+        if (!state.dirtyPaths.size) {
+          return "continue";
+        }
+        const answer = window.prompt(
+          "Dirty files detected. Type 'save' to save and switch, 'discard' to switch without saving, or 'cancel' to stay here.",
+          "save",
+        );
+        if (answer === null) {
+          return "cancel";
+        }
+        const normalized = answer.trim().toLowerCase();
+        if (normalized === "save") {
+          await saveDirtyFiles();
+          return "continue";
+        }
+        if (normalized === "discard") {
+          return "continue";
+        }
+        return "cancel";
+      }
+
+      function renderEnvironments() {
+        renderActiveEnvironmentSummary();
+        recentEnvList.innerHTML = "";
+        envList.innerHTML = "";
+        if (!state.environments.length) {
+          envList.innerHTML = '<div class="muted">No environments yet. Import the SSH config first.</div>';
+          return;
+        }
+
+        const recents = getRecentEnvironments();
+        if (recents.length) {
+          for (const [index, env] of recents.entries()) {
+            const probeStatus = getProbePresentation(env.id);
+            const chip = document.createElement("button");
+            chip.className = `recent-chip ${state.selectedId === env.id ? "active" : ""}`;
+            chip.type = "button";
+            chip.innerHTML = `
+              <strong>${escapeHtml(env.hostAlias)}</strong>
+              <span class="mini">${escapeHtml(env.hostName)}:${env.port}</span>
+              <span class="mini">${escapeHtml(index === 0 ? "Alt+1" : `Alt+${index + 1}`)}</span>
+            `;
+            chip.title = `${env.hostAlias} · ${probeStatus.detail}`;
+            chip.onclick = async () => {
+              await switchEnvironment(env);
+            };
+            recentEnvList.appendChild(chip);
+          }
+        } else {
+          recentEnvList.innerHTML = '<div class="mini muted">Recent environments will appear here after you switch once.</div>';
+        }
+
+        const filteredEnvironments = getFilteredEnvironments();
+        if (!filteredEnvironments.length) {
+          envList.innerHTML = '<div class="env-list-empty">No environments match this search.</div>';
+          return;
+        }
+
+        for (const env of filteredEnvironments) {
+          const item = document.createElement("div");
+          const isActive = state.selectedId === env.id;
+          const isPreferredOnly = !isActive && state.preferredEnvironmentId === env.id;
+          item.className = `env-item ${isActive ? "active" : ""} ${isPreferredOnly ? "preferred" : ""}`.trim();
+          const usedLabel = env.lastUsedAt ? new Date(env.lastUsedAt).toLocaleString() : "never";
+          const resumeSession = getEnvironmentSession(env.id, env.defaultWorkspacePath || null);
+          const probeStatus = getProbePresentation(env.id);
+          const sessionSummary = resumeSession.currentFilePath
+            ? `resume ${basename(resumeSession.currentFilePath)}`
+            : resumeSession.currentPath
+              ? `resume dir ${resumeSession.currentPath}`
+              : "resume fresh";
+          const selectionSummary = isActive ? "connected" : isPreferredOnly ? "last used, idle" : sessionSummary;
+          item.innerHTML = `
+            <div class="env-heading">
+              <div class="env-name">${escapeHtml(env.hostAlias)}</div>
+              <span class="${probeStatus.className}" title="${escapeHtml(probeStatus.detail)}">${escapeHtml(
+                probeStatus.label.replace("status: ", ""),
+              )}</span>
+            </div>
+            <div class="env-meta" title="${escapeHtml(env.hostName)}:${env.port} | ${escapeHtml(env.user || "unknown")} | ${escapeHtml(env.defaultWorkspacePath || "(missing)") }">${escapeHtml(env.hostName)}:${env.port} | ${escapeHtml(env.user || "unknown")} | ${escapeHtml(env.defaultWorkspacePath || "(missing)")}</div>
+            <div class="env-meta">${escapeHtml(env.authMode)} | ${escapeHtml(usedLabel)} | ${escapeHtml(selectionSummary)}</div>
+          `;
+
+          const actions = document.createElement("div");
+          actions.className = "env-actions";
+
+          const selectButton = document.createElement("button");
+          selectButton.textContent = "Switch";
+          selectButton.onclick = async () => {
+            await switchEnvironment(env);
+          };
+
+          const probeButton = document.createElement("button");
+          probeButton.className = "secondary";
+          probeButton.textContent = probeStatus.label.includes("probing") ? "Probing..." : "Probe";
+          probeButton.disabled = probeStatus.label.includes("probing");
+          probeButton.onclick = async () => {
+            log(`Probing ${env.hostAlias}...`);
+            await probeEnvironmentStatus(env);
+          };
+
+          actions.appendChild(selectButton);
+          actions.appendChild(probeButton);
+          item.appendChild(actions);
+          envList.appendChild(item);
+        }
+      }
+
+      async function fetchDirectoryEntries(remotePath) {
+        const payload = await getJson(
+          `/api/environments/${encodeURIComponent(state.selectedId)}/files?path=${encodeURIComponent(remotePath)}`,
+        );
+        const entries = payload.entries || [];
+        state.explorerEntries.set(remotePath, entries);
+        return entries;
+      }
+
+      async function toggleDirectoryEntry(entryPath) {
+        if (!state.selectedId) {
+          return;
+        }
+        if (state.expandedDirs.has(entryPath)) {
+          state.expandedDirs.delete(entryPath);
+          renderExplorer();
+          return;
+        }
+        state.expandedDirs.add(entryPath);
+        if (!state.explorerEntries.has(entryPath) && !state.loadingDirs.has(entryPath)) {
+          state.loadingDirs.add(entryPath);
+          renderExplorer();
+          try {
+            await fetchDirectoryEntries(entryPath);
+          } catch (error) {
+            state.expandedDirs.delete(entryPath);
+            log("Directory expand failed", { path: entryPath, message: String(error) });
+          } finally {
+            state.loadingDirs.delete(entryPath);
+          }
+        }
+        renderExplorer();
+      }
+
+      function treeIndent(depth) {
+        return 12 + depth * 16;
+      }
+
+      function appendExplorerEntries(container, entries, depth = 0) {
+        for (const entry of entries) {
+          const item = document.createElement("div");
+          item.className = "entry tree";
+          item.style.paddingLeft = `${treeIndent(depth)}px`;
+          const isExpanded = entry.isDirectory && state.expandedDirs.has(entry.path);
+          const isLoading = entry.isDirectory && state.loadingDirs.has(entry.path);
+          const childEntries = entry.isDirectory ? state.explorerEntries.get(entry.path) || [] : [];
+          item.innerHTML = `
+            <div class="entry-row">
+              <span class="entry-toggle">${entry.isDirectory ? (isExpanded ? "▾" : "▸") : "•"}</span>
+              <div class="entry-name" title="${escapeHtml(entry.path)}">${entry.isDirectory ? "[DIR]" : "[FILE]"} ${escapeHtml(entry.name)}</div>
+            </div>
+          `;
+          item.onclick = async () => {
+            try {
+              if (entry.isDirectory) {
+                await toggleDirectoryEntry(entry.path);
+                return;
+              }
+              await openRemoteFile(entry.path);
+            } catch (error) {
+              log("Remote entry open failed", {
+                path: entry.path,
+                message: String(error),
+              });
+            }
+          };
+          container.appendChild(item);
+          if (entry.isDirectory && isLoading) {
+            const loading = document.createElement("div");
+            loading.className = "mini";
+            loading.style.paddingLeft = `${treeIndent(depth + 1)}px`;
+            loading.textContent = "Loading...";
+            container.appendChild(loading);
+          }
+          if (entry.isDirectory && isExpanded && childEntries.length) {
+            appendExplorerEntries(container, childEntries, depth + 1);
+          }
+        }
+      }
+
+      function renderExplorer() {
+        explorer.innerHTML = "";
+        currentPath.textContent = state.currentPath || "No environment selected";
+        renderActiveEnvironmentSummary();
+        if (!state.selectedId) {
+          explorer.innerHTML = '<div class="muted">Select an environment first.</div>';
+          return;
+        }
+        const rootEntries = state.currentPath ? state.explorerEntries.get(state.currentPath) || [] : [];
+        if (!rootEntries.length) {
+          explorer.innerHTML = '<div class="muted">This directory is empty.</div>';
+          return;
+        }
+        appendExplorerEntries(explorer, rootEntries, 0);
+      }
+
+      function basename(path) {
+        return path.split("/").filter(Boolean).pop() || path;
+      }
+
+      function updateEditorMeta(path) {
+        const modelState = state.models.get(path);
+        const workspaceRoot = state.workspaceRoots.get(path);
+        if (!modelState) {
+          editorMeta.textContent = "Pick a file from the remote explorer.";
+          return;
+        }
+        const parts = [`${guessLanguage(path)}`, `${modelState.model.getValue().length} chars`];
+        if (workspaceRoot) {
+          parts.push(`root ${workspaceRoot}`);
+        }
+        editorMeta.textContent = parts.join(" | ");
+      }
+
+      function rememberCurrentViewState() {
+        if (!state.editor || !state.currentFilePath) {
+          return;
+        }
+        const viewState = state.editor.saveViewState();
+        snapshotCurrentCursorPosition();
+        if (viewState) {
+          state.viewStates.set(state.currentFilePath, viewState);
+        }
+      }
+
+      function focusEditorLocation(line, column = 1) {
+        if (!state.editor || !line) {
+          return;
+        }
+        const position = { lineNumber: line, column };
+        state.editor.setPosition(position);
+        state.editor.revealPositionInCenter(position);
+        state.editor.focus();
+      }
+
+      function resetEditorWorkspaceState(previousEnvId = state.selectedId) {
+        stashCurrentEnvironmentViewState(previousEnvId);
+        for (const [, timer] of state.changeTimers.entries()) {
+          clearTimeout(timer);
+        }
+        for (const [, timer] of state.diagnosticsTimers.entries()) {
+          clearTimeout(timer);
+        }
+        for (const [, modelState] of state.models.entries()) {
+          modelState.listener.dispose();
+          modelState.model.dispose();
+        }
+        state.currentFilePath = null;
+        state.openTabs = [];
+        state.dirtyPaths.clear();
+        state.models.clear();
+        state.fileMetadata.clear();
+        state.cursorPositions.clear();
+        state.viewStates.clear();
+        state.workspaceRoots.clear();
+        state.changeTimers.clear();
+        state.diagnosticsTimers.clear();
+        state.currentDiagnostics = [];
+        state.currentLspStatus = null;
+        state.lastIntelBackend = null;
+        state.lspRecoveryInFlight = false;
+        clearConflictState();
+        if (state.editor) {
+          state.editor.setModel(null);
+        }
+        currentFileLabel.textContent = "No file open";
+        editorMeta.textContent = "Pick a file from the remote explorer.";
+        renderTabs();
+        renderDiagnostics();
+        if (state.appStatus) {
+          renderStatusPills(state.appStatus);
+        }
+      }
+
+      function renderTabs() {
+        tabsBar.innerHTML = "";
+        if (!state.openTabs.length) {
+          tabsBar.innerHTML = '<div class="muted">No open files yet.</div>';
+          return;
+        }
+
+        for (const path of state.openTabs) {
+          const chip = document.createElement("div");
+          chip.className = `tab-chip ${state.currentFilePath === path ? "active" : ""}`;
+
+          const label = document.createElement("span");
+          label.textContent = basename(path);
+          chip.appendChild(label);
+
+          if (state.dirtyPaths.has(path)) {
+            const dot = document.createElement("span");
+            dot.className = "dirty-dot";
+            chip.appendChild(dot);
+          }
+
+          const closeButton = document.createElement("button");
+          closeButton.className = "tab-close";
+          closeButton.textContent = "x";
+          closeButton.onclick = (event) => {
+            event.stopPropagation();
+            closeTab(path);
+          };
+          chip.appendChild(closeButton);
+
+          chip.onclick = async () => {
+            await activateOpenTab(path);
+          };
+          tabsBar.appendChild(chip);
+        }
+      }
+
+      async function activateOpenTab(path) {
+        const modelState = state.models.get(path);
+        if (!modelState) {
+          await openRemoteFile(path);
+          return;
+        }
+        rememberCurrentViewState();
+        state.editor.setModel(modelState.model);
+        state.currentFilePath = path;
+        currentFileLabel.textContent = path;
+        const viewState = state.viewStates.get(path);
+        if (viewState) {
+          state.editor.restoreViewState(viewState);
+        }
+        updateEditorMeta(path);
+        renderTabs();
+        renderDiagnostics();
+        state.editor.focus();
+        persistSelectedEnvironmentSession();
+        void refreshLspStatus();
+      }
+
+      function closeTab(path) {
+        if (state.currentFilePath === path) {
+          rememberCurrentViewState();
+        }
+        state.openTabs = state.openTabs.filter((item) => item !== path);
+        state.dirtyPaths.delete(path);
+        state.workspaceRoots.delete(path);
+        state.fileMetadata.delete(path);
+        state.viewStates.delete(path);
+        const timer = state.changeTimers.get(path);
+        if (timer) {
+          clearTimeout(timer);
+          state.changeTimers.delete(path);
+        }
+        const diagnosticsTimer = state.diagnosticsTimers.get(path);
+        if (diagnosticsTimer) {
+          clearTimeout(diagnosticsTimer);
+          state.diagnosticsTimers.delete(path);
+        }
+        const modelState = state.models.get(path);
+        if (modelState) {
+          modelState.listener.dispose();
+          modelState.model.dispose();
+          state.models.delete(path);
+        }
+        if (state.currentFilePath === path) {
+          const next = state.openTabs[state.openTabs.length - 1] ?? null;
+          state.currentFilePath = next;
+          if (next) {
+            void activateOpenTab(next);
+          } else if (state.editor) {
+            state.editor.setModel(null);
+            currentFileLabel.textContent = "No file open";
+            editorMeta.textContent = "Pick a file from the remote explorer.";
+            state.currentDiagnostics = [];
+            renderDiagnostics();
+          }
+        }
+        renderTabs();
+        persistSelectedEnvironmentSession();
+        void refreshLspStatus();
+      }
+
+      function setModelMarkers(path, diagnostics) {
+        if (!state.monaco || state.editorRuntime !== "monaco") {
+          setCurrentDiagnostics(path, diagnostics);
+          return;
+        }
+        const modelState = state.models.get(path);
+        if (!modelState) return;
+        const markers = diagnostics.map((item) => ({
+          message: item.message,
+          severity: item.severity || state.monaco.MarkerSeverity.Info,
+          startLineNumber: item.range.start.line + 1,
+          startColumn: item.range.start.character + 1,
+          endLineNumber: item.range.end.line + 1,
+          endColumn: item.range.end.character + 1,
+          source: item.source || "pyright",
+          code: item.code,
+        }));
+        state.monaco.editor.setModelMarkers(modelState.model, "remote-lsp", markers);
+        setCurrentDiagnostics(path, diagnostics);
+      }
+
+      function scheduleDiagnostics(path, delay = 700) {
+        const existing = state.diagnosticsTimers.get(path);
+        if (existing) {
+          clearTimeout(existing);
+        }
+        const timer = window.setTimeout(async () => {
+          if (!state.selectedId) return;
+          try {
+            const payload = await getJson(
+              `/api/environments/${encodeURIComponent(state.selectedId)}/lsp/diagnostics?path=${encodeURIComponent(path)}`,
+            );
+            setModelMarkers(path, payload.diagnostics || []);
+          } catch (error) {
+            log("Diagnostics refresh failed", { path, message: String(error) });
+          }
+        }, delay);
+        state.diagnosticsTimers.set(path, timer);
+      }
+
+      function appendExplorerEntries(container, entries, depth = 0) {
+        for (const entry of entries) {
+          const item = document.createElement("div");
+          item.className = "entry tree";
+          item.style.paddingLeft = `${treeIndent(depth)}px`;
+          const isExpanded = entry.isDirectory && state.expandedDirs.has(entry.path);
+          const isLoading = entry.isDirectory && state.loadingDirs.has(entry.path);
+          const childEntries = entry.isDirectory ? state.explorerEntries.get(entry.path) || [] : [];
+
+          const row = document.createElement("div");
+          row.className = "entry-row";
+
+          const toggle = document.createElement("button");
+          toggle.type = "button";
+          toggle.className = "entry-toggle";
+          toggle.textContent = entry.isDirectory ? (isExpanded ? "v" : ">") : "-";
+          toggle.title = entry.isDirectory ? (isExpanded ? "Collapse directory" : "Expand directory") : "File";
+          toggle.disabled = !entry.isDirectory;
+
+          const kind = document.createElement("span");
+          kind.className = `entry-kind ${entry.isDirectory ? "dir" : "file"}`;
+          kind.textContent = entry.isDirectory
+            ? "dir"
+            : ((entry.name.split(".").pop() || "file").slice(0, 4).toLowerCase());
+
+          const label = document.createElement("button");
+          label.type = "button";
+          label.className = "entry-name entry-button";
+          label.title = entry.path;
+          label.textContent = entry.name;
+
+          if (entry.isDirectory) {
+            const onToggle = async (event) => {
+              event.stopPropagation();
+              await toggleDirectoryEntry(entry.path);
+            };
+            toggle.onclick = onToggle;
+            label.onclick = onToggle;
+          } else {
+            label.onclick = async (event) => {
+              event.stopPropagation();
+              try {
+                await openRemoteFile(entry.path);
+              } catch (error) {
+                log("Remote entry open failed", {
+                  path: entry.path,
+                  message: String(error),
+                });
+              }
+            };
+          }
+
+          row.appendChild(toggle);
+          row.appendChild(kind);
+          row.appendChild(label);
+          item.appendChild(row);
+          container.appendChild(item);
+
+          if (entry.isDirectory && isLoading) {
+            const loading = document.createElement("div");
+            loading.className = "mini";
+            loading.style.paddingLeft = `${treeIndent(depth + 1)}px`;
+            loading.textContent = "Loading...";
+            container.appendChild(loading);
+          }
+          if (entry.isDirectory && isExpanded && childEntries.length) {
+            appendExplorerEntries(container, childEntries, depth + 1);
+          }
+        }
+      }
+
+      function appendExplorerEntries(container, entries, depth = 0) {
+        for (const entry of entries) {
+          const item = document.createElement("div");
+          item.className = "entry tree";
+          item.style.paddingLeft = `${treeIndent(depth)}px`;
+          const isExpanded = entry.isDirectory && state.expandedDirs.has(entry.path);
+          const isLoading = entry.isDirectory && state.loadingDirs.has(entry.path);
+          const childEntries = entry.isDirectory ? state.explorerEntries.get(entry.path) || [] : [];
+
+          const row = document.createElement("div");
+          row.className = "entry-row";
+
+          const toggle = document.createElement("button");
+          toggle.type = "button";
+          toggle.className = "entry-toggle";
+          toggle.textContent = entry.isDirectory ? (isExpanded ? "▾" : "▸") : "•";
+          toggle.title = entry.isDirectory ? (isExpanded ? "Collapse directory" : "Expand directory") : "File";
+          toggle.disabled = !entry.isDirectory;
+
+          const icon = document.createElement("span");
+          icon.className = `entry-icon ${entry.isDirectory ? "dir" : "file"}`;
+
+          const label = document.createElement("button");
+          label.type = "button";
+          label.className = "entry-name entry-button";
+          label.title = entry.path;
+          label.textContent = entry.name;
+
+          const meta = document.createElement("span");
+          meta.className = "entry-meta";
+          meta.textContent = entry.isDirectory ? "" : ((entry.name.split(".").pop() || "").slice(0, 6));
+          meta.title = entry.isDirectory ? "" : `.${entry.name.split(".").pop() || ""}`;
+
+          if (entry.isDirectory) {
+            const onToggle = async (event) => {
+              event.stopPropagation();
+              await toggleDirectoryEntry(entry.path);
+            };
+            toggle.onclick = onToggle;
+            label.onclick = onToggle;
+          } else {
+            label.onclick = async (event) => {
+              event.stopPropagation();
+              try {
+                await openRemoteFile(entry.path);
+              } catch (error) {
+                log("Remote entry open failed", {
+                  path: entry.path,
+                  message: String(error),
+                });
+              }
+            };
+          }
+
+          row.appendChild(toggle);
+          row.appendChild(icon);
+          row.appendChild(label);
+          if (!entry.isDirectory && meta.textContent) {
+            row.appendChild(meta);
+          }
+          item.appendChild(row);
+          container.appendChild(item);
+
+          if (entry.isDirectory && isLoading) {
+            const loading = document.createElement("div");
+            loading.className = "mini";
+            loading.style.paddingLeft = `${treeIndent(depth + 1)}px`;
+            loading.textContent = "Loading...";
+            container.appendChild(loading);
+          }
+          if (entry.isDirectory && isExpanded && childEntries.length) {
+            appendExplorerEntries(container, childEntries, depth + 1);
+          }
+        }
+      }
+
+      function appendExplorerEntries(container, entries, depth = 0) {
+        for (const entry of entries) {
+          const item = document.createElement("div");
+          item.className = "entry tree";
+          item.style.paddingLeft = `${treeIndent(depth)}px`;
+          const isExpanded = entry.isDirectory && state.expandedDirs.has(entry.path);
+          const isLoading = entry.isDirectory && state.loadingDirs.has(entry.path);
+          const childEntries = entry.isDirectory ? state.explorerEntries.get(entry.path) || [] : [];
+
+          const row = document.createElement("div");
+          row.className = "entry-row";
+
+          const toggle = document.createElement("button");
+          toggle.type = "button";
+          toggle.className = "entry-toggle";
+          toggle.textContent = entry.isDirectory ? (isExpanded ? "v" : ">") : ".";
+          toggle.title = entry.isDirectory ? (isExpanded ? "Collapse directory" : "Expand directory") : "File";
+          toggle.disabled = !entry.isDirectory;
+
+          const icon = document.createElement("span");
+          icon.className = `entry-icon ${entry.isDirectory ? "dir" : "file"}`;
+
+          const label = document.createElement("button");
+          label.type = "button";
+          label.className = "entry-name entry-button";
+          label.title = entry.path;
+          label.textContent = entry.name;
+
+          const meta = document.createElement("span");
+          meta.className = "entry-meta";
+          meta.textContent = entry.isDirectory ? "" : ((entry.name.split(".").pop() || "").slice(0, 6));
+          meta.title = entry.isDirectory ? "" : `.${entry.name.split(".").pop() || ""}`;
+
+          if (entry.isDirectory) {
+            const onToggle = async (event) => {
+              event.stopPropagation();
+              await toggleDirectoryEntry(entry.path);
+            };
+            toggle.onclick = onToggle;
+            label.onclick = onToggle;
+          } else {
+            label.onclick = async (event) => {
+              event.stopPropagation();
+              try {
+                await openRemoteFile(entry.path);
+              } catch (error) {
+                log("Remote entry open failed", {
+                  path: entry.path,
+                  message: String(error),
+                });
+              }
+            };
+          }
+
+          row.appendChild(toggle);
+          row.appendChild(icon);
+          row.appendChild(label);
+          if (!entry.isDirectory && meta.textContent) {
+            row.appendChild(meta);
+          }
+          item.appendChild(row);
+          container.appendChild(item);
+
+          if (entry.isDirectory && isLoading) {
+            const loading = document.createElement("div");
+            loading.className = "mini";
+            loading.style.paddingLeft = `${treeIndent(depth + 1)}px`;
+            loading.textContent = "Loading...";
+            container.appendChild(loading);
+          }
+          if (entry.isDirectory && isExpanded && childEntries.length) {
+            appendExplorerEntries(container, childEntries, depth + 1);
+          }
+        }
+      }
+
+      async function ensureMonaco() {
+        if (state.monaco) {
+          if (state.editorRuntime !== "monaco") {
+            mountMonacoEditor();
+          }
+          return state.monaco;
+        }
+        if (!state.monacoLoadPromise) {
+          state.monacoLoadPromise = new Promise(async (resolve) => {
+            try {
+              if (typeof window.require !== "function") {
+                await new Promise((resolveScript, rejectScript) => {
+                  const script = document.createElement("script");
+                  script.src = "/vendor/monaco/loader.js";
+                  script.onload = resolveScript;
+                  script.onerror = () => rejectScript(new Error("failed to load monaco loader"));
+                  document.head.appendChild(script);
+                });
+              }
+              if (typeof window.require !== "function") {
+                throw new Error("monaco loader is unavailable");
+              }
+              const monaco = await Promise.race([
+                new Promise((resolveEditor) => {
+                  window.require.config({
+                    paths: {
+                      vs: "/vendor/monaco",
+                    },
+                  });
+                  window.require(["vs/editor/editor.main"], () => resolveEditor(window.monaco));
+                }),
+                new Promise((_, reject) => {
+                  window.setTimeout(() => reject(new Error("monaco load timed out")), 4500);
+                }),
+              ]);
+              resolve(monaco);
+            } catch (error) {
+              state.monacoLoadPromise = null;
+              log("Monaco unavailable, using fallback editor", { message: String(error) });
+              resolve(null);
+            }
+          });
+        }
+
+        state.monaco = await state.monacoLoadPromise;
+        if (!state.monaco) {
+          createPlainEditor();
+          return null;
+        }
+
+        if (!state.monacoProvidersRegistered) {
+          state.monaco.languages.registerCompletionItemProvider("python", {
+            triggerCharacters: [".", "_"],
+            provideCompletionItems: async (model, position) => {
+              if (!state.selectedId) return { suggestions: [] };
+              const payload = await postJson(
+                `/api/environments/${encodeURIComponent(state.selectedId)}/lsp/completion`,
+                {
+                  path: model.uri.path,
+                  content: model.getValue(),
+                  line: position.lineNumber - 1,
+                  character: position.column - 1,
+                },
+              );
+              state.lastIntelBackend = payload.backend || "pyright";
+              if (state.appStatus) {
+                renderStatusPills(state.appStatus);
+              }
+              return {
+                suggestions: (payload.items || []).map((item) => ({
+                  label: item.label,
+                  kind: item.kind || state.monaco.languages.CompletionItemKind.Text,
+                  detail: item.detail,
+                  documentation: item.documentation,
+                  insertText: item.insertText || item.label,
+                  sortText: item.sortText,
+                  range: undefined,
+                })),
+              };
+            },
+          });
+
+          state.monaco.languages.registerHoverProvider("python", {
+            provideHover: async (model, position) => {
+              if (!state.selectedId) return null;
+              const payload = await postJson(`/api/environments/${encodeURIComponent(state.selectedId)}/lsp/hover`, {
+                path: model.uri.path,
+                content: model.getValue(),
+                line: position.lineNumber - 1,
+                character: position.column - 1,
+              });
+              state.lastIntelBackend = payload.backend || "pyright";
+              if (state.appStatus) {
+                renderStatusPills(state.appStatus);
+              }
+              if (!payload.hover?.contents) {
+                return null;
+              }
+              return {
+                contents: [{ value: payload.hover.contents }],
+              };
+            },
+          });
+
+          state.monaco.languages.registerDefinitionProvider("python", {
+            provideDefinition: async (model, position) => {
+              if (!state.selectedId) return [];
+              const content = model.getValue();
+              const line = position.lineNumber - 1;
+              const character = position.column - 1;
+              const cacheKey = makeDefinitionCacheKey(model.uri.path, content, line, character);
+              const cached = state.definitionCache.get(cacheKey);
+              if (cached) {
+                if (cached.locationsResolved?.[0]) {
+                  await revealRemoteLocation(cached.locationsResolved[0], { quiet: true });
+                }
+                return cached.locations.map((location) => ({
+                  uri: state.monaco.Uri.parse(remoteUri(location.path)),
+                  range: {
+                    startLineNumber: location.range.start.line + 1,
+                    startColumn: location.range.start.character + 1,
+                    endLineNumber: location.range.end.line + 1,
+                    endColumn: location.range.end.character + 1,
+                  },
+                }));
+              }
+              const requestStartedAt = performance.now();
+              const payload = await postJson(
+                `/api/environments/${encodeURIComponent(state.selectedId)}/lsp/definition`,
+                {
+                  path: model.uri.path,
+                  content,
+                  line,
+                  character,
+                },
+              );
+              state.lastIntelBackend = payload.backend || "pyright";
+              if (state.appStatus) {
+                renderStatusPills(state.appStatus);
+              }
+              const locations = payload.locationsResolved || [];
+              state.definitionCache.set(cacheKey, {
+                locations,
+                locationsResolved: locations,
+              });
+              log("Definition response received", {
+                source_path: model.uri.path,
+                backend: payload.backend || "pyright",
+                result_count: locations.length,
+                elapsed_ms: Math.round(performance.now() - requestStartedAt),
+              });
+              const revealStartedAt = performance.now();
+              if (locations[0]) {
+                await revealRemoteLocation(locations[0], { quiet: true });
+              }
+              log("Definition navigation finished", {
+                source_path: model.uri.path,
+                opened_targets: locations.slice(0, 1).map((location) => location.path),
+                resolved_count: locations.length,
+                reveal_elapsed_ms: Math.round(performance.now() - revealStartedAt),
+                total_elapsed_ms: Math.round(performance.now() - requestStartedAt),
+              });
+              return locations.map((location) => ({
+                uri: state.monaco.Uri.parse(remoteUri(location.path)),
+                range: {
+                  startLineNumber: location.range.start.line + 1,
+                  startColumn: location.range.start.character + 1,
+                  endLineNumber: location.range.end.line + 1,
+                  endColumn: location.range.end.character + 1,
+                },
+              }));
+            },
+          });
+          state.monacoProvidersRegistered = true;
+        }
+
+        mountMonacoEditor();
+        return state.monaco;
+      }
+
+      async function bootstrapLsp(options = {}) {
+        if (!state.selectedId) return;
+        if (!options.quiet) {
+          log(options.recovery ? "Recovering remote Python language service..." : "Starting remote Python language service...");
+        }
+        const payload = await postJson(`/api/environments/${encodeURIComponent(state.selectedId)}/lsp/bootstrap`, {});
+        state.currentLspStatus = payload.status || null;
+        if (state.currentLspStatus?.initialized) {
+          state.lastIntelBackend = state.lastIntelBackend || "pyright";
+        }
+        if (state.appStatus) {
+          renderStatusPills(state.appStatus);
+        }
+        if (!options.quiet) {
+          log("LSP ready", payload);
+        }
+      }
+
+      async function syncDocument(path, content) {
+        if (!state.selectedId) return;
+        await postJson(`/api/environments/${encodeURIComponent(state.selectedId)}/lsp/change`, {
+          path,
+          content,
+        });
+        scheduleDiagnostics(path, 500);
+      }
+
+      function attachModelListeners(path, model) {
+        const disposable = model.onDidChangeContent(() => {
+          for (const key of [...state.definitionCache.keys()]) {
+            if (key.startsWith(`${path}::`)) {
+              state.definitionCache.delete(key);
+            }
+          }
+          const timer = state.changeTimers.get(path);
+          if (timer) {
+            clearTimeout(timer);
+          }
+          state.dirtyPaths.add(path);
+          renderTabs();
+          const handle = window.setTimeout(async () => {
+            try {
+              await syncDocument(path, model.getValue());
+              editorMeta.textContent = `${path} | unsaved local edits synchronized to remote LSP`;
+            } catch (error) {
+              log("LSP sync failed", { message: String(error) });
+            }
+          }, 450);
+          state.changeTimers.set(path, handle);
+        });
+        return disposable;
+      }
+
+      async function ensureModel(path, content) {
+        let modelState = state.models.get(path);
+        if (!modelState) {
+          const language = guessLanguage(path);
+          const model =
+            state.editorRuntime === "monaco" && state.monaco
+              ? state.monaco.editor.createModel(content, language, state.monaco.Uri.parse(remoteUri(path)))
+              : createPlainModel(path, content);
+          const listener = attachModelListeners(path, model);
+          modelState = { model, listener };
+          state.models.set(path, modelState);
+        } else if (modelState.model.getValue() !== content) {
+          modelState.model.setValue(content);
+        }
+        return modelState.model;
+      }
+
+      async function openRemoteFile(path, options = {}) {
+        if (!state.selectedId) return;
+        const openStartedAt = performance.now();
+        if (!options.quiet) {
+          log(`Opening ${path}...`);
+        }
+        if (!state.editor) {
+          createPlainEditor();
+        }
+        void prewarmMonaco();
+        const payload = await getJson(
+          `/api/environments/${encodeURIComponent(state.selectedId)}/file?path=${encodeURIComponent(path)}`,
+        );
+        const model = await ensureModel(path, payload.file.content);
+        state.fileMetadata.set(path, payload.file.metadata || null);
+        clearConflictState();
+        rememberCurrentViewState();
+        state.editor.setModel(model);
+        state.currentFilePath = path;
+        if (!state.openTabs.includes(path)) {
+          state.openTabs.push(path);
+        }
+        currentFileLabel.textContent = path;
+        updateEditorMeta(path);
+        renderTabs();
+        if (options.line) {
+          focusEditorLocation(options.line, options.column || 1);
+        } else {
+          const viewState = state.viewStates.get(path);
+          if (viewState) {
+            state.editor.restoreViewState(viewState);
+          }
+        }
+        state.editor.layout();
+        renderDiagnostics();
+        if (!options.quiet) {
+          log(`Opened ${path}`, {
+            ...payload.file,
+            elapsed_ms: Math.round(performance.now() - openStartedAt),
+          });
+        }
+        persistSelectedEnvironmentSession();
+        if (state.appStatus) {
+          renderStatusPills(state.appStatus);
+        } else {
+          renderActiveEnvironmentSummary();
+        }
+        void (async () => {
+          try {
+            const lspOpen = await openDocumentInLsp(path, payload.file.content, { allowRecovery: true });
+            if (lspOpen.status?.workspacePath) {
+              state.workspaceRoots.set(path, lspOpen.status.workspacePath);
+            }
+            state.currentLspStatus = lspOpen.status || null;
+            state.lastIntelBackend = "pyright";
+            updateEditorMeta(path);
+            setCurrentDiagnostics(path, lspOpen.diagnostics || []);
+            scheduleDiagnostics(path, 500);
+            if (state.appStatus) {
+              renderStatusPills(state.appStatus);
+            } else {
+              renderActiveEnvironmentSummary();
+            }
+          } catch (error) {
+            updateEditorMeta(path);
+            log("Opened file, but remote LSP sync lagged behind", {
+              path,
+              message: String(error),
+            });
+          }
+        })();
+      }
+
+      async function revealRemoteLocation(location, options = {}) {
+        const revealStartedAt = performance.now();
+        const line = location.range.start.line + 1;
+        const column = location.range.start.character + 1;
+        if (!state.models.has(location.path)) {
+          await openRemoteFile(location.path, {
+            line,
+            column,
+            quiet: options.quiet,
+          });
+          log("Definition reveal complete", {
+            path: location.path,
+            line,
+            column,
+            openedFromDisk: true,
+            elapsed_ms: Math.round(performance.now() - revealStartedAt),
+          });
+          return;
+        }
+        await activateOpenTab(location.path);
+        focusEditorLocation(line, column);
+        log("Definition reveal complete", {
+          path: location.path,
+          line,
+          column,
+          openedFromDisk: false,
+          elapsed_ms: Math.round(performance.now() - revealStartedAt),
+        });
+      }
+
+      async function saveRemoteFile(path, content, options = {}) {
+        if (!state.selectedId) {
+          return null;
+        }
+        const payload = await putJson(`/api/environments/${encodeURIComponent(state.selectedId)}/file`, {
+          path,
+          content,
+          expectedModifiedTimeMs: state.fileMetadata.get(path)?.modifiedTimeMs ?? null,
+          force: Boolean(options.force),
+        });
+        state.fileMetadata.set(path, {
+          ...(state.fileMetadata.get(path) || {}),
+          modifiedTimeMs: payload.result?.modifiedTimeMs,
+          size: content.length,
+        });
+        if (state.conflictState?.path === path) {
+          clearConflictState();
+        }
+        state.dirtyPaths.delete(path);
+        renderTabs();
+        setModelMarkers(path, payload.diagnostics || []);
+        if (state.currentFilePath === path) {
+          editorMeta.textContent = `${path} | saved to remote host`;
+        }
+        persistSelectedEnvironmentSession();
+        return payload;
+      }
+
+      async function saveDirtyFiles() {
+        const dirtyPaths = [...state.dirtyPaths];
+        for (const path of dirtyPaths) {
+          const modelState = state.models.get(path);
+          if (!modelState) {
+            continue;
+          }
+          await saveRemoteFile(path, modelState.model.getValue());
+        }
+        log("Saved dirty files before switch", { count: dirtyPaths.length, paths: dirtyPaths });
+      }
+
+      async function saveCurrentFile() {
+        if (!state.currentFilePath || !state.editor) return;
+        const model = state.editor.getModel();
+        if (!model) return;
+        let payload = null;
+        try {
+          payload = await saveRemoteFile(state.currentFilePath, model.getValue());
+        } catch (error) {
+          if (error instanceof ApiError && error.status === 409 && error.payload?.code === "conflict") {
+            state.conflictState = {
+              path: state.currentFilePath,
+              localContent: model.getValue(),
+              remoteContent: error.payload.currentFile?.content || "",
+              metadata: error.payload.currentFile?.metadata || null,
+            };
+            renderConflictState();
+            log("Remote save conflict detected", {
+              path: state.currentFilePath,
+              remoteModifiedTimeMs: error.payload.currentFile?.metadata?.modifiedTimeMs,
+            });
+            return;
+          } else {
+            throw error;
+          }
+        }
+        if (!payload) {
+          return;
+        }
+        log("Remote save complete", payload);
+      }
+
+      async function loadDirectory() {
+        if (!state.selectedId || !state.currentPath) {
+          renderExplorer();
+          return;
+        }
+        state.expandedDirs.clear();
+        await fetchDirectoryEntries(state.currentPath);
+        renderExplorer();
+        persistSelectedEnvironmentSession();
+        void refreshLspStatus();
+      }
+
+      function appendExplorerEntries(container, entries, depth = 0) {
+        for (const entry of entries) {
+          const item = document.createElement("div");
+          item.className = "entry tree";
+          item.style.paddingLeft = `${treeIndent(depth)}px`;
+          const isExpanded = entry.isDirectory && state.expandedDirs.has(entry.path);
+          const isLoading = entry.isDirectory && state.loadingDirs.has(entry.path);
+          const childEntries = entry.isDirectory ? state.explorerEntries.get(entry.path) || [] : [];
+
+          const row = document.createElement("div");
+          row.className = "entry-row";
+
+          const toggle = document.createElement("button");
+          toggle.type = "button";
+          toggle.className = "entry-toggle";
+          toggle.textContent = entry.isDirectory ? (isExpanded ? "▾" : "▸") : "•";
+          toggle.title = entry.isDirectory ? (isExpanded ? "Collapse directory" : "Expand directory") : "File";
+          toggle.disabled = !entry.isDirectory;
+
+          const label = document.createElement("button");
+          label.type = "button";
+          label.className = "entry-name entry-button";
+          label.title = entry.path;
+          label.textContent = `${entry.isDirectory ? "[DIR]" : "[FILE]"} ${entry.name}`;
+
+          if (entry.isDirectory) {
+            const onToggle = async (event) => {
+              event.stopPropagation();
+              await toggleDirectoryEntry(entry.path);
+            };
+            toggle.onclick = onToggle;
+            label.onclick = onToggle;
+          } else {
+            label.onclick = async (event) => {
+              event.stopPropagation();
+              try {
+                await openRemoteFile(entry.path);
+              } catch (error) {
+                log("Remote entry open failed", {
+                  path: entry.path,
+                  message: String(error),
+                });
+              }
+            };
+          }
+
+          row.appendChild(toggle);
+          row.appendChild(label);
+          item.appendChild(row);
+          container.appendChild(item);
+
+          if (entry.isDirectory && isLoading) {
+            const loading = document.createElement("div");
+            loading.className = "mini";
+            loading.style.paddingLeft = `${treeIndent(depth + 1)}px`;
+            loading.textContent = "Loading...";
+            container.appendChild(loading);
+          }
+          if (entry.isDirectory && isExpanded && childEntries.length) {
+            appendExplorerEntries(container, childEntries, depth + 1);
+          }
+        }
+      }
+
+      async function ensureMonaco() {
+        if (state.monaco) {
+          if (state.editorRuntime !== "monaco") {
+            mountMonacoEditor();
+          }
+          return state.monaco;
+        }
+
+        if (!state.monacoLoadPromise) {
+          state.monacoLoadPromise = new Promise(async (resolve) => {
+            try {
+              if (!monacoAmdRequire || typeof monacoAmdRequire.config !== "function") {
+                await new Promise((resolveScript, rejectScript) => {
+                  const existing = document.querySelector('script[data-monaco-loader="true"]');
+                  if (existing) {
+                    const onReady = () => {
+                      monacoAmdRequire =
+                        typeof window.require === "function" && typeof window.require.config === "function"
+                          ? window.require
+                          : null;
+                      resolveScript();
+                    };
+                    existing.addEventListener("load", onReady, { once: true });
+                    existing.addEventListener("error", () => rejectScript(new Error("failed to load monaco loader")), {
+                      once: true,
+                    });
+                    if (existing.dataset.ready === "true") {
+                      onReady();
+                    }
+                    return;
+                  }
+                  const script = document.createElement("script");
+                  script.src = "/vendor/monaco/loader.js";
+                  script.dataset.monacoLoader = "true";
+                  script.onload = () => {
+                    script.dataset.ready = "true";
+                    monacoAmdRequire =
+                      typeof window.require === "function" && typeof window.require.config === "function"
+                        ? window.require
+                        : null;
+                    resolveScript();
+                  };
+                  script.onerror = () => rejectScript(new Error("failed to load monaco loader"));
+                  document.head.appendChild(script);
+                });
+              }
+
+              if (!monacoAmdRequire || typeof monacoAmdRequire.config !== "function") {
+                throw new Error("monaco loader is unavailable");
+              }
+
+              window.MonacoEnvironment = {
+                getWorkerUrl() {
+                  return `data:text/javascript;charset=utf-8,${encodeURIComponent(
+                    "self.MonacoEnvironment={baseUrl:'/vendor/monaco/'};importScripts('/vendor/monaco/base/worker/workerMain.js');",
+                  )}`;
+                },
+              };
+
+              const monaco = await Promise.race([
+                new Promise((resolveEditor) => {
+                  monacoAmdRequire.config({
+                    paths: {
+                      vs: "/vendor/monaco",
+                    },
+                  });
+                  monacoAmdRequire(["vs/editor/editor.main"], () => resolveEditor(window.monaco));
+                }),
+                new Promise((_, reject) => {
+                  window.setTimeout(() => reject(new Error("monaco load timed out")), 4500);
+                }),
+              ]);
+
+              resolve(monaco);
+            } catch (error) {
+              state.monacoLoadPromise = null;
+              log("Monaco unavailable, using fallback editor", { message: String(error) });
+              resolve(null);
+            }
+          });
+        }
+
+        state.monaco = await state.monacoLoadPromise;
+        if (!state.monaco) {
+          createPlainEditor();
+          return null;
+        }
+
+        if (!state.monacoProvidersRegistered) {
+          state.monaco.languages.registerCompletionItemProvider("python", {
+            triggerCharacters: [".", "_"],
+            provideCompletionItems: async (model, position) => {
+              if (!state.selectedId) return { suggestions: [] };
+              const payload = await postJson(
+                `/api/environments/${encodeURIComponent(state.selectedId)}/lsp/completion`,
+                {
+                  path: model.uri.path,
+                  content: model.getValue(),
+                  line: position.lineNumber - 1,
+                  character: position.column - 1,
+                },
+              );
+              state.lastIntelBackend = payload.backend || "pyright";
+              if (state.appStatus) {
+                renderStatusPills(state.appStatus);
+              }
+              return {
+                suggestions: (payload.items || []).map((item) => ({
+                  label: item.label,
+                  kind: item.kind || state.monaco.languages.CompletionItemKind.Text,
+                  detail: item.detail,
+                  documentation: item.documentation,
+                  insertText: item.insertText || item.label,
+                  sortText: item.sortText,
+                  range: undefined,
+                })),
+              };
+            },
+          });
+
+          state.monaco.languages.registerHoverProvider("python", {
+            provideHover: async (model, position) => {
+              if (!state.selectedId) return null;
+              const payload = await postJson(`/api/environments/${encodeURIComponent(state.selectedId)}/lsp/hover`, {
+                path: model.uri.path,
+                content: model.getValue(),
+                line: position.lineNumber - 1,
+                character: position.column - 1,
+              });
+              state.lastIntelBackend = payload.backend || "pyright";
+              if (state.appStatus) {
+                renderStatusPills(state.appStatus);
+              }
+              if (!payload.hover?.contents) {
+                return null;
+              }
+              return {
+                contents: [{ value: payload.hover.contents }],
+              };
+            },
+          });
+
+          state.monaco.languages.registerDefinitionProvider("python", {
+            provideDefinition: async (model, position) => {
+              if (!state.selectedId) return [];
+              const requestStartedAt = performance.now();
+              const payload = await postJson(
+                `/api/environments/${encodeURIComponent(state.selectedId)}/lsp/definition`,
+                {
+                  path: model.uri.path,
+                  content: model.getValue(),
+                  line: position.lineNumber - 1,
+                  character: position.column - 1,
+                },
+              );
+              state.lastIntelBackend = payload.backend || "pyright";
+              if (state.appStatus) {
+                renderStatusPills(state.appStatus);
+              }
+              const locations = payload.locationsResolved || [];
+              log("Definition response received", {
+                source_path: model.uri.path,
+                backend: payload.backend || "pyright",
+                result_count: locations.length,
+                elapsed_ms: Math.round(performance.now() - requestStartedAt),
+              });
+              const revealStartedAt = performance.now();
+              if (locations[0]) {
+                await revealRemoteLocation(locations[0], { quiet: true });
+              }
+              log("Definition navigation finished", {
+                source_path: model.uri.path,
+                opened_targets: locations.slice(0, 1).map((location) => location.path),
+                resolved_count: locations.length,
+                reveal_elapsed_ms: Math.round(performance.now() - revealStartedAt),
+                total_elapsed_ms: Math.round(performance.now() - requestStartedAt),
+              });
+              return locations.map((location) => ({
+                uri: state.monaco.Uri.parse(remoteUri(location.path)),
+                range: {
+                  startLineNumber: location.range.start.line + 1,
+                  startColumn: location.range.start.character + 1,
+                  endLineNumber: location.range.end.line + 1,
+                  endColumn: location.range.end.character + 1,
+                },
+              }));
+            },
+          });
+          state.monacoProvidersRegistered = true;
+        }
+
+        mountMonacoEditor();
+        return state.monaco;
+      }
+
+      async function refreshEnvironments(options = {}) {
+        state.environments = await getJson("/api/environments");
+        renderEnvironments();
+        if (options.warmStatuses) {
+          void warmRecentEnvironmentStatuses();
+        }
+      }
+
+      async function bootstrap() {
+        await loadStoredSessions();
+        state.preferredEnvironmentId = window.localStorage.getItem(LAST_ENV_STORAGE_KEY);
+        createPlainEditor();
+        void prewarmMonaco();
+        renderTabs();
+        renderDiagnostics();
+        const status = await getJson("/api/status");
+        renderStatusPills(status);
+        startLspStatusPolling();
+        await refreshEnvironments({ warmStatuses: false });
+      }
+
+      document.getElementById("importButton").onclick = async () => {
+        log("Importing SSH config...");
+        const result = await postJson("/api/import", {});
+        state.environments = result.environments;
+        state.preferredEnvironmentId = window.localStorage.getItem(LAST_ENV_STORAGE_KEY);
+        renderEnvironments();
+        log("Imported environments", result);
+      };
+
+      refreshStatusesButton.onclick = async (event) => {
+        const scope = event.shiftKey ? "all" : "recent";
+        await refreshEnvironmentStatuses(scope);
+      };
+
+      envSearchInput.addEventListener("input", () => {
+        state.envSearchQuery = envSearchInput.value || "";
+        renderEnvironments();
+      });
+
+      window.addEventListener("keydown", (event) => {
+        if (event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey) {
+          if (["1", "2", "3", "4", "5"].includes(event.key)) {
+            const recents = getRecentEnvironments();
+            const target = recents[Number.parseInt(event.key, 10) - 1];
+            if (target) {
+              event.preventDefault();
+              void switchEnvironment(target);
+            }
+            return;
+          }
+          if (event.key === "[") {
+            event.preventDefault();
+            void switchRecentEnvironmentByOffset(-1);
+            return;
+          }
+          if (event.key === "]") {
+            event.preventDefault();
+            void switchRecentEnvironmentByOffset(1);
+          }
+        }
+      });
+
+      document.getElementById("refreshButton").onclick = bootstrap;
+      document.getElementById("bootstrapLspButton").onclick = bootstrapLsp;
+      document.getElementById("saveButton").onclick = saveCurrentFile;
+      document.getElementById("upButton").onclick = async () => {
+        if (!state.currentPath || state.currentPath === "/") {
+          return;
+        }
+        state.currentPath = state.currentPath.replace(/\/+$/, "").replace(/\/[^/]+$/, "") || "/";
+        await loadDirectory();
+      };
+
+      window.addEventListener("beforeunload", () => {
+        persistSelectedEnvironmentSession();
+      });
+
+      bootstrap().catch((error) => {
+        log("Startup failed", { message: String(error) });
+      });
+    </script>
+  </body>
+</html>

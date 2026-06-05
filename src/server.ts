@@ -1,0 +1,967 @@
+import express from "express";
+import { createHash } from "node:crypto";
+import { readFileSync, existsSync } from "node:fs";
+import { join } from "node:path";
+import {
+  DEFAULT_REGISTRY_PATH,
+  loadEnvironmentRegistry,
+  markEnvironmentUsed,
+  mergeImportedProfiles,
+  saveEnvironmentRegistry,
+  stripImportedPasswords,
+} from "./core/environmentRegistry";
+import { RemoteLspSessionManager } from "./core/lspSession";
+import { probeEnvironment } from "./core/probe";
+import { pythonCompletion, pythonDefinition, pythonHover, warmPythonIntel } from "./core/pythonIntel";
+import { getRemoteFileMetadata, listRemoteDirectory, readRemoteTextFile, writeRemoteTextFile } from "./core/remoteFs";
+import {
+  DEFAULT_SESSION_STORE_PATH,
+  getEnvironmentSession,
+  loadSessionStore,
+  setEnvironmentSession,
+  setLastSelectedEnvironment,
+} from "./core/sessionStore";
+import { hasSecret, readSecret, storeSecret } from "./core/secretStore";
+import { parseSshConfigFile } from "./core/sshConfig";
+import { EnvironmentRecord, EnvironmentSessionState } from "./core/types";
+import { detectPythonWorkspaceRoot, extractPythonImportRoots } from "./core/remoteWorkspace";
+
+const app = express();
+const port = Number.parseInt(process.env.PORT ?? "3060", 10);
+const defaultConfigPath = process.env.SSH_CONFIG_PATH ?? "C:\\Users\\YZS\\.ssh\\config_common.txt";
+const LSP_HOVER_TIMEOUT_MS = 5000;
+const LSP_DEFINITION_TIMEOUT_MS = 8000;
+const LSP_COMPLETION_TIMEOUT_MS = 3500;
+const lspSessions = new RemoteLspSessionManager();
+const definitionCache = new Map<
+  string,
+  {
+    locations: Array<{ uri: string; range: { start: { line: number; character: number }; end: { line: number; character: number } } }>;
+    locationsResolved: Array<{
+      uri: string;
+      range: { start: { line: number; character: number }; end: { line: number; character: number } };
+      path: string;
+    }>;
+    backend: "jedi" | "pyright";
+  }
+>();
+const DEFINITION_CACHE_LIMIT = 256;
+
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`${label} timed out after ${timeoutMs}ms`)), timeoutMs);
+    promise
+      .then((value) => {
+        clearTimeout(timer);
+        resolve(value);
+      })
+      .catch((error) => {
+        clearTimeout(timer);
+        reject(error);
+      });
+  });
+}
+
+function isTimeoutError(error: unknown): boolean {
+  return error instanceof Error && /timed out/i.test(error.message);
+}
+
+async function retryOnTimeout<T>(
+  factory: () => Promise<T>,
+  timeoutMs: number,
+  label: string,
+  retryDelayMs = 700,
+): Promise<T> {
+  try {
+    return await withTimeout(factory(), timeoutMs, label);
+  } catch (error) {
+    if (!isTimeoutError(error)) {
+      throw error;
+    }
+    await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
+    return withTimeout(factory(), timeoutMs, `${label} retry`);
+  }
+}
+
+function sanitizeEnvironment<T extends { importedPassword?: string; credentialRef?: string }>(environment: T): T {
+  return {
+    ...environment,
+    credentialRef: undefined,
+    importedPassword: "",
+  };
+}
+
+function contentSignature(content: string | null): string {
+  if (!content) {
+    return "nocontent";
+  }
+  return createHash("sha1").update(content).digest("hex");
+}
+
+function makeDefinitionCacheKey(
+  environmentId: string,
+  remotePath: string,
+  line: number,
+  character: number,
+  content: string | null,
+): string {
+  return `${environmentId}::${remotePath}::${line}::${character}::${contentSignature(content)}`;
+}
+
+function rememberDefinitionCache(
+  key: string,
+  value: {
+    locations: Array<{ uri: string; range: { start: { line: number; character: number }; end: { line: number; character: number } } }>;
+    locationsResolved: Array<{
+      uri: string;
+      range: { start: { line: number; character: number }; end: { line: number; character: number } };
+      path: string;
+    }>;
+    backend: "jedi" | "pyright";
+  },
+): void {
+  if (definitionCache.has(key)) {
+    definitionCache.delete(key);
+  }
+  definitionCache.set(key, value);
+  while (definitionCache.size > DEFINITION_CACHE_LIMIT) {
+    const oldestKey = definitionCache.keys().next().value;
+    if (!oldestKey) {
+      break;
+    }
+    definitionCache.delete(oldestKey);
+  }
+}
+
+function defaultLspStatus(workspacePath = ""): Record<string, unknown> {
+  return {
+    connected: false,
+    initialized: false,
+    serverCommand: "pyright-langserver --stdio",
+    workspacePath,
+    lastError: "",
+    openDocuments: [],
+  };
+}
+
+function applyNoStore(res: express.Response): void {
+  res.set(applyNoStoreHeaders());
+}
+
+function applyNoStoreHeaders(): Record<string, string> {
+  return {
+    "Cache-Control": "no-store, no-cache, must-revalidate, proxy-revalidate",
+    Pragma: "no-cache",
+    Expires: "0",
+    "Surrogate-Control": "no-store",
+  };
+}
+
+function ensureCredentialRef(record: EnvironmentRecord): string | undefined {
+  if (record.credentialRef) {
+    return record.credentialRef;
+  }
+  if (record.authMode === "password") {
+    return `${record.id}::password`;
+  }
+  return undefined;
+}
+
+function migrateLegacyRegistrySecrets(): void {
+  const current = loadEnvironmentRegistry();
+  let changed = false;
+  const migrated = current.map((record) => {
+    const credentialRef = ensureCredentialRef(record);
+    if (record.importedPassword && credentialRef) {
+      storeSecret(credentialRef, record.importedPassword);
+      changed = true;
+      return {
+        ...record,
+        credentialRef,
+        importedPassword: undefined,
+        hasSecret: true,
+      };
+    }
+    if (credentialRef && hasSecret(credentialRef) && (!record.hasSecret || record.credentialRef !== credentialRef)) {
+      changed = true;
+      return {
+        ...record,
+        credentialRef,
+        hasSecret: true,
+      };
+    }
+    return {
+      ...record,
+      credentialRef,
+      importedPassword: undefined,
+    };
+  });
+  if (changed || current.some((item) => item.importedPassword)) {
+    saveEnvironmentRegistry(stripImportedPasswords(migrated));
+  }
+}
+
+function resolveEnvironmentRecord(record: EnvironmentRecord | undefined): EnvironmentRecord | null {
+  if (!record) {
+    return null;
+  }
+  const secret = record.credentialRef ? readSecret(record.credentialRef) : "";
+  return {
+    ...record,
+    importedPassword: secret || undefined,
+    hasSecret: Boolean(secret) || record.hasSecret,
+  };
+}
+
+function loadSanitizedEnvironments(): EnvironmentRecord[] {
+  return loadEnvironmentRegistry().map((item) =>
+    sanitizeEnvironment({
+      ...item,
+      hasSecret: Boolean(item.credentialRef && hasSecret(item.credentialRef)) || item.hasSecret,
+      importedPassword: undefined,
+    }),
+  );
+}
+
+async function resolveProjectEnvironment(
+  selected: EnvironmentRecord,
+  remotePath: string,
+  content?: string,
+): Promise<EnvironmentRecord> {
+  if (!remotePath.endsWith(".py")) {
+    return selected;
+  }
+  const workspacePath = await detectPythonWorkspaceRoot(
+    selected,
+    remotePath,
+    extractPythonImportRoots(content ?? ""),
+  );
+  if (!workspacePath || workspacePath === selected.defaultWorkspacePath) {
+    return selected;
+  }
+  return {
+    ...selected,
+    id: `${selected.id}::workspace::${workspacePath}`,
+    defaultWorkspacePath: workspacePath,
+  };
+}
+
+app.use(express.json());
+app.disable("etag");
+app.use("/assets", express.static(join(process.cwd(), "src", "ui"), {
+  etag: false,
+  lastModified: false,
+  cacheControl: false,
+  setHeaders: (res) => applyNoStore(res),
+}));
+app.use("/vendor/monaco", express.static(join(process.cwd(), "node_modules", "monaco-editor", "min", "vs"), {
+  etag: false,
+  lastModified: false,
+  cacheControl: false,
+  setHeaders: (res) => applyNoStore(res),
+}));
+migrateLegacyRegistrySecrets();
+
+app.get("/", (_req, res) => {
+  res.set(applyNoStoreHeaders());
+  res.type("html").send(readFileSync(join(process.cwd(), "src", "ui", "index.html"), "utf8"));
+});
+
+app.get("/api/status", (_req, res) => {
+  res.json({
+    ok: true,
+    configPath: defaultConfigPath,
+    registryPath: DEFAULT_REGISTRY_PATH,
+    sessionStorePath: DEFAULT_SESSION_STORE_PATH,
+    configExists: existsSync(defaultConfigPath),
+  });
+});
+
+app.post("/api/import", (_req, res) => {
+  const imported = parseSshConfigFile(defaultConfigPath);
+  const current = loadEnvironmentRegistry();
+  const merged = mergeImportedProfiles(current, imported);
+  for (const profile of imported) {
+    if (profile.importedPassword) {
+      const candidate = merged.find((item) => item.hostAlias === profile.hostAlias && item.sourceConfigPath === profile.sourceConfigPath);
+      if (candidate?.credentialRef) {
+        storeSecret(candidate.credentialRef, profile.importedPassword);
+        candidate.hasSecret = true;
+      }
+    }
+  }
+  const stripped = stripImportedPasswords(
+    merged.map((item) => ({
+      ...item,
+      importedPassword: undefined,
+      hasSecret: Boolean(item.credentialRef && hasSecret(item.credentialRef)) || item.hasSecret,
+    })),
+  );
+  saveEnvironmentRegistry(stripped);
+  res.json({
+    ok: true,
+    count: stripped.length,
+    environments: stripped.map((item) => sanitizeEnvironment(item)),
+  });
+});
+
+app.get("/api/environments", (_req, res) => {
+  res.json(loadSanitizedEnvironments());
+});
+
+app.get("/api/sessions", (_req, res) => {
+  res.json({
+    ok: true,
+    ...loadSessionStore(),
+  });
+});
+
+app.post("/api/environments/:id/select", (req, res) => {
+  const targetId = req.params.id;
+  const environments = loadEnvironmentRegistry();
+  const next = markEnvironmentUsed(environments, targetId);
+  saveEnvironmentRegistry(next);
+  setLastSelectedEnvironment(targetId);
+  const selected = next.find((item) => item.id === targetId);
+  if (!selected) {
+    res.status(404).json({ ok: false, message: "environment not found" });
+    return;
+  }
+  const hydratedSelected = resolveEnvironmentRecord(selected);
+  res.json({
+    ok: true,
+    selected: sanitizeEnvironment({
+      ...selected,
+      hasSecret: Boolean(selected.credentialRef && hasSecret(selected.credentialRef)) || selected.hasSecret,
+    }),
+  });
+  if (hydratedSelected) {
+    void warmPythonIntel(hydratedSelected).catch(() => {
+      // Background warmup is opportunistic; the real request path still handles failures.
+    });
+  }
+});
+
+app.get("/api/environments/:id/session", (req, res) => {
+  const targetId = req.params.id;
+  const session = getEnvironmentSession(targetId);
+  res.json({
+    ok: true,
+    environmentId: targetId,
+    session,
+  });
+});
+
+app.put("/api/environments/:id/session", (req, res) => {
+  const targetId = req.params.id;
+  const session = req.body?.session as EnvironmentSessionState | undefined;
+  if (!session || !Array.isArray(session.openTabs) || typeof session.cursorPositions !== "object") {
+    res.status(400).json({ ok: false, message: "valid session payload is required" });
+    return;
+  }
+  const payload = setEnvironmentSession(targetId, {
+    currentPath: session.currentPath ?? null,
+    openTabs: session.openTabs,
+    currentFilePath: session.currentFilePath ?? null,
+    cursorPositions: session.cursorPositions ?? {},
+  });
+  if (payload.lastSelectedId !== targetId) {
+    setLastSelectedEnvironment(targetId);
+  }
+  res.json({
+    ok: true,
+    environmentId: targetId,
+    session: payload.sessions[targetId],
+  });
+});
+
+app.get("/api/environments/:id/probe", async (req, res) => {
+  const selected = resolveEnvironmentRecord(loadEnvironmentRegistry().find((item) => item.id === req.params.id));
+  if (!selected) {
+    res.status(404).json({ ok: false, message: "environment not found" });
+    return;
+  }
+  const probe = await probeEnvironment(selected);
+  res.json(probe);
+});
+
+app.get("/api/environments/:id/files", async (req, res) => {
+  const selected = resolveEnvironmentRecord(loadEnvironmentRegistry().find((item) => item.id === req.params.id));
+  if (!selected) {
+    res.status(404).json({ ok: false, message: "environment not found" });
+    return;
+  }
+
+  const remotePath =
+    typeof req.query.path === "string" && req.query.path
+      ? req.query.path
+      : selected.defaultWorkspacePath;
+
+  if (!remotePath) {
+    res.status(400).json({ ok: false, message: "workspace path is missing" });
+    return;
+  }
+
+  try {
+    const entries = await listRemoteDirectory(selected, remotePath);
+    res.json({
+      ok: true,
+      path: remotePath,
+      entries,
+    });
+  } catch (error) {
+    res.status(500).json({
+      ok: false,
+      message: error instanceof Error ? error.message : "directory listing failed",
+    });
+  }
+});
+
+app.get("/api/environments/:id/file", async (req, res) => {
+  const selected = resolveEnvironmentRecord(loadEnvironmentRegistry().find((item) => item.id === req.params.id));
+  if (!selected) {
+    res.status(404).json({ ok: false, message: "environment not found" });
+    return;
+  }
+
+  const remotePath = typeof req.query.path === "string" ? req.query.path : "";
+  if (!remotePath) {
+    res.status(400).json({ ok: false, message: "file path is required" });
+    return;
+  }
+
+  try {
+    const file = await readRemoteTextFile(selected, remotePath);
+    res.json({
+      ok: true,
+      file,
+    });
+  } catch (error) {
+    res.status(500).json({
+      ok: false,
+      message: error instanceof Error ? error.message : "file read failed",
+    });
+  }
+});
+
+app.put("/api/environments/:id/file", async (req, res) => {
+  const selected = resolveEnvironmentRecord(loadEnvironmentRegistry().find((item) => item.id === req.params.id));
+  if (!selected) {
+    res.status(404).json({ ok: false, message: "environment not found" });
+    return;
+  }
+
+  const remotePath = typeof req.body?.path === "string" ? req.body.path : "";
+  const content = typeof req.body?.content === "string" ? req.body.content : null;
+  const expectedModifiedTimeMs =
+    typeof req.body?.expectedModifiedTimeMs === "number" ? req.body.expectedModifiedTimeMs : null;
+  const force = Boolean(req.body?.force);
+  if (!remotePath || content === null) {
+    res.status(400).json({ ok: false, message: "path and content are required" });
+    return;
+  }
+
+  try {
+    const envForFile = await resolveProjectEnvironment(selected, remotePath, content);
+    const currentMetadata = await getRemoteFileMetadata(envForFile, remotePath);
+    if (
+      !force &&
+      expectedModifiedTimeMs !== null &&
+      currentMetadata.modifiedTimeMs !== undefined &&
+      currentMetadata.modifiedTimeMs !== expectedModifiedTimeMs
+    ) {
+      const currentFile = await readRemoteTextFile(envForFile, remotePath);
+      res.status(409).json({
+        ok: false,
+        code: "conflict",
+        message: "remote file changed since it was opened locally",
+        currentFile,
+      });
+      return;
+    }
+    const result = await writeRemoteTextFile(envForFile, remotePath, content);
+    const session = lspSessions.getSession(envForFile);
+    await session.changeDocument(remotePath, content);
+    await session.saveDocument(remotePath);
+    res.json({
+      ok: true,
+      result,
+      diagnostics: session.getDiagnostics(remotePath),
+    });
+  } catch (error) {
+    res.status(500).json({
+      ok: false,
+      message: error instanceof Error ? error.message : "file write failed",
+    });
+  }
+});
+
+app.post("/api/environments/:id/lsp/bootstrap", async (req, res) => {
+  const selected = resolveEnvironmentRecord(loadEnvironmentRegistry().find((item) => item.id === req.params.id));
+  if (!selected) {
+    res.status(404).json({ ok: false, message: "environment not found" });
+    return;
+  }
+
+  try {
+    const session = lspSessions.getSession(selected);
+    await session.ensureStarted();
+    res.json({
+      ok: true,
+      status: session.getStatus(),
+    });
+  } catch (error) {
+    res.status(500).json({
+      ok: false,
+      message: error instanceof Error ? error.message : "failed to bootstrap LSP",
+    });
+  }
+});
+
+app.get("/api/environments/:id/lsp/status", async (req, res) => {
+  const selected = resolveEnvironmentRecord(loadEnvironmentRegistry().find((item) => item.id === req.params.id));
+  if (!selected) {
+    res.status(404).json({ ok: false, message: "environment not found" });
+    return;
+  }
+
+  const remotePath = typeof req.query.path === "string" ? req.query.path : "";
+  const workspacePathHint = typeof req.query.workspacePath === "string" ? req.query.workspacePath : "";
+
+  try {
+    let envForFile = selected;
+    if (workspacePathHint) {
+      envForFile = {
+        ...selected,
+        id: `${selected.id}::workspace::${workspacePathHint}`,
+        defaultWorkspacePath: workspacePathHint,
+      };
+    } else if (remotePath) {
+      envForFile = await resolveProjectEnvironment(selected, remotePath);
+    }
+
+    const existing =
+      lspSessions.getExistingSession(envForFile.id) ??
+      (remotePath ? lspSessions.findSessionByRemotePath(remotePath) : null) ??
+      (envForFile.defaultWorkspacePath ? lspSessions.findSessionByWorkspacePath(envForFile.defaultWorkspacePath) : null);
+    res.json({
+      ok: true,
+      status: existing ? existing.getStatus() : defaultLspStatus(envForFile.defaultWorkspacePath ?? ""),
+      diagnostics: remotePath && existing ? existing.getDiagnostics(remotePath) : [],
+      environmentId: envForFile.id,
+    });
+  } catch (error) {
+    res.status(500).json({
+      ok: false,
+      message: error instanceof Error ? error.message : "failed to fetch lsp status",
+    });
+  }
+});
+
+app.post("/api/environments/:id/lsp/reset", async (req, res) => {
+  const selected = resolveEnvironmentRecord(loadEnvironmentRegistry().find((item) => item.id === req.params.id));
+  if (!selected) {
+    res.status(404).json({ ok: false, message: "environment not found" });
+    return;
+  }
+
+  const remotePath = typeof req.body?.path === "string" ? req.body.path : "";
+  const workspacePathHint = typeof req.body?.workspacePath === "string" ? req.body.workspacePath : "";
+
+  try {
+    let envForFile = selected;
+    if (workspacePathHint) {
+      envForFile = {
+        ...selected,
+        id: `${selected.id}::workspace::${workspacePathHint}`,
+        defaultWorkspacePath: workspacePathHint,
+      };
+    } else if (remotePath) {
+      envForFile = await resolveProjectEnvironment(selected, remotePath);
+    }
+
+    const reset =
+      lspSessions.resetSession(envForFile.id, "manual reset requested") ||
+      (remotePath
+        ? (() => {
+            const byPath = lspSessions.findSessionByRemotePath(remotePath);
+            const status = byPath?.getStatus() as { workspacePath?: string } | undefined;
+            if (byPath && status?.workspacePath) {
+              return lspSessions.resetSession(
+                `${selected.id}::workspace::${status.workspacePath}`,
+                "manual reset requested",
+              );
+            }
+            return false;
+          })()
+        : false) ||
+      (envForFile.defaultWorkspacePath
+        ? lspSessions.resetSession(
+            `${selected.id}::workspace::${envForFile.defaultWorkspacePath}`,
+            "manual reset requested",
+          )
+        : false) ||
+      lspSessions.resetSession(selected.id, "manual reset requested");
+
+    res.json({
+      ok: true,
+      reset,
+      environmentId: envForFile.id,
+    });
+  } catch (error) {
+    res.status(500).json({
+      ok: false,
+      message: error instanceof Error ? error.message : "failed to reset lsp session",
+    });
+  }
+});
+
+app.post("/api/environments/:id/lsp/disconnect", async (req, res) => {
+  const selected = resolveEnvironmentRecord(loadEnvironmentRegistry().find((item) => item.id === req.params.id));
+  if (!selected) {
+    res.status(404).json({ ok: false, message: "environment not found" });
+    return;
+  }
+
+  const remotePath = typeof req.body?.path === "string" ? req.body.path : "";
+  const workspacePathHint = typeof req.body?.workspacePath === "string" ? req.body.workspacePath : "";
+
+  try {
+    let envForFile = selected;
+    if (workspacePathHint) {
+      envForFile = {
+        ...selected,
+        id: `${selected.id}::workspace::${workspacePathHint}`,
+        defaultWorkspacePath: workspacePathHint,
+      };
+    } else if (remotePath) {
+      envForFile = await resolveProjectEnvironment(selected, remotePath);
+    }
+
+    const disconnected =
+      lspSessions.dropTransport(envForFile.id, "manual transport drop requested") ||
+      (remotePath
+        ? (() => {
+            const byPath = lspSessions.findSessionByRemotePath(remotePath);
+            const status = byPath?.getStatus() as { workspacePath?: string } | undefined;
+            if (byPath && status?.workspacePath) {
+              return lspSessions.dropTransport(
+                `${selected.id}::workspace::${status.workspacePath}`,
+                "manual transport drop requested",
+              );
+            }
+            return false;
+          })()
+        : false) ||
+      (envForFile.defaultWorkspacePath
+        ? lspSessions.dropTransport(
+            `${selected.id}::workspace::${envForFile.defaultWorkspacePath}`,
+            "manual transport drop requested",
+          )
+        : false) ||
+      lspSessions.dropTransport(selected.id, "manual transport drop requested");
+
+    res.json({
+      ok: true,
+      disconnected,
+      environmentId: envForFile.id,
+    });
+  } catch (error) {
+    res.status(500).json({
+      ok: false,
+      message: error instanceof Error ? error.message : "failed to drop lsp transport",
+    });
+  }
+});
+
+app.post("/api/environments/:id/lsp/open", async (req, res) => {
+  const selected = resolveEnvironmentRecord(loadEnvironmentRegistry().find((item) => item.id === req.params.id));
+  if (!selected) {
+    res.status(404).json({ ok: false, message: "environment not found" });
+    return;
+  }
+
+  const remotePath = typeof req.body?.path === "string" ? req.body.path : "";
+  const content = typeof req.body?.content === "string" ? req.body.content : "";
+  const languageId = typeof req.body?.languageId === "string" ? req.body.languageId : "python";
+  if (!remotePath) {
+    res.status(400).json({ ok: false, message: "file path is required" });
+    return;
+  }
+
+  try {
+    const envForFile = await resolveProjectEnvironment(selected, remotePath, content);
+    const session = lspSessions.getSession(envForFile);
+    await session.openDocument(remotePath, content, languageId);
+    res.json({
+      ok: true,
+      diagnostics: session.getDiagnostics(remotePath),
+      status: session.getStatus(),
+    });
+    if (languageId === "python" || remotePath.endsWith(".py")) {
+      void warmPythonIntel(envForFile).catch(() => {
+        // Background warmup is opportunistic; the interactive request path handles failures.
+      });
+    }
+  } catch (error) {
+    res.status(500).json({
+      ok: false,
+      message: error instanceof Error ? error.message : "failed to open document in LSP",
+    });
+  }
+});
+
+app.post("/api/environments/:id/lsp/change", async (req, res) => {
+  const selected = resolveEnvironmentRecord(loadEnvironmentRegistry().find((item) => item.id === req.params.id));
+  if (!selected) {
+    res.status(404).json({ ok: false, message: "environment not found" });
+    return;
+  }
+
+  const remotePath = typeof req.body?.path === "string" ? req.body.path : "";
+  const content = typeof req.body?.content === "string" ? req.body.content : "";
+  if (!remotePath) {
+    res.status(400).json({ ok: false, message: "file path is required" });
+    return;
+  }
+
+  try {
+    const envForFile = await resolveProjectEnvironment(selected, remotePath, content);
+    const session = lspSessions.getSession(envForFile);
+    await session.changeDocument(remotePath, content);
+    res.json({
+      ok: true,
+      diagnostics: session.getDiagnostics(remotePath),
+    });
+  } catch (error) {
+    res.status(500).json({
+      ok: false,
+      message: error instanceof Error ? error.message : "failed to sync document change",
+    });
+  }
+});
+
+app.get("/api/environments/:id/lsp/diagnostics", async (req, res) => {
+  const selected = resolveEnvironmentRecord(loadEnvironmentRegistry().find((item) => item.id === req.params.id));
+  if (!selected) {
+    res.status(404).json({ ok: false, message: "environment not found" });
+    return;
+  }
+
+  const remotePath = typeof req.query.path === "string" ? req.query.path : "";
+  if (!remotePath) {
+    res.status(400).json({ ok: false, message: "file path is required" });
+    return;
+  }
+
+  try {
+    const envForFile = await resolveProjectEnvironment(selected, remotePath);
+    const session = lspSessions.getSession(envForFile);
+    await session.ensureStarted();
+    res.json({
+      ok: true,
+      diagnostics: session.getDiagnostics(remotePath),
+    });
+  } catch (error) {
+    res.status(500).json({
+      ok: false,
+      message: error instanceof Error ? error.message : "failed to fetch diagnostics",
+    });
+  }
+});
+
+app.post("/api/environments/:id/lsp/hover", async (req, res) => {
+  const selected = resolveEnvironmentRecord(loadEnvironmentRegistry().find((item) => item.id === req.params.id));
+  if (!selected) {
+    res.status(404).json({ ok: false, message: "environment not found" });
+    return;
+  }
+
+  const remotePath = typeof req.body?.path === "string" ? req.body.path : "";
+  const content = typeof req.body?.content === "string" ? req.body.content : null;
+  const line = Number.isInteger(req.body?.line) ? req.body.line : 0;
+  const character = Number.isInteger(req.body?.character) ? req.body.character : 0;
+  if (!remotePath) {
+    res.status(400).json({ ok: false, message: "file path is required" });
+    return;
+  }
+
+  try {
+    const envForFile = await resolveProjectEnvironment(selected, remotePath, content ?? undefined);
+    const session = lspSessions.getSession(envForFile);
+    const hover = await retryOnTimeout(
+      () => session.hover(remotePath, { line, character }),
+      LSP_HOVER_TIMEOUT_MS,
+      "LSP hover",
+    );
+    res.json({ ok: true, hover, backend: "pyright" });
+  } catch (error) {
+    try {
+      const fileContent = content ?? (await readRemoteTextFile(selected, remotePath)).content;
+      const hover = await pythonHover(selected, remotePath, fileContent, { line, character });
+      res.json({
+        ok: true,
+        hover,
+        backend: "jedi",
+      });
+    } catch (fallbackError) {
+      res.status(500).json({
+        ok: false,
+        message:
+          fallbackError instanceof Error ? fallbackError.message : String(error ?? "hover request failed"),
+      });
+    }
+  }
+});
+
+app.post("/api/environments/:id/lsp/definition", async (req, res) => {
+  const selected = resolveEnvironmentRecord(loadEnvironmentRegistry().find((item) => item.id === req.params.id));
+  if (!selected) {
+    res.status(404).json({ ok: false, message: "environment not found" });
+    return;
+  }
+
+  const remotePath = typeof req.body?.path === "string" ? req.body.path : "";
+  const content = typeof req.body?.content === "string" ? req.body.content : null;
+  const line = Number.isInteger(req.body?.line) ? req.body.line : 0;
+  const character = Number.isInteger(req.body?.character) ? req.body.character : 0;
+  if (!remotePath) {
+    res.status(400).json({ ok: false, message: "file path is required" });
+    return;
+  }
+
+  const definitionCacheKey = makeDefinitionCacheKey(req.params.id, remotePath, line, character, content);
+  const cachedDefinition = definitionCache.get(definitionCacheKey);
+  if (cachedDefinition) {
+    rememberDefinitionCache(definitionCacheKey, cachedDefinition);
+    res.json({
+      ok: true,
+      ...cachedDefinition,
+      cached: true,
+    });
+    return;
+  }
+
+  try {
+    const envForFile = await resolveProjectEnvironment(selected, remotePath, content ?? undefined);
+    const fileContent = content ?? (await readRemoteTextFile(envForFile, remotePath)).content;
+    const fastLocations = await pythonDefinition(envForFile, remotePath, fileContent, { line, character });
+    if (fastLocations.length) {
+      const payload = {
+        ok: true,
+        locations: fastLocations,
+        locationsResolved: fastLocations.map((location) => ({
+          ...location,
+          path: lspSessions.uriToRemotePath(location.uri),
+        })),
+        backend: "jedi",
+      } as const;
+      rememberDefinitionCache(definitionCacheKey, {
+        locations: payload.locations,
+        locationsResolved: payload.locationsResolved,
+        backend: payload.backend,
+      });
+      res.json(payload);
+      return;
+    }
+    const session = lspSessions.getSession(envForFile);
+    const locations = await retryOnTimeout(
+      () => session.definition(remotePath, { line, character }),
+      LSP_DEFINITION_TIMEOUT_MS,
+      "LSP definition",
+    );
+    const payload = {
+      ok: true,
+      locations,
+      locationsResolved: locations.map((location) => ({
+        ...location,
+        path: lspSessions.uriToRemotePath(location.uri),
+      })),
+      backend: "pyright",
+    } as const;
+    rememberDefinitionCache(definitionCacheKey, {
+      locations: payload.locations,
+      locationsResolved: payload.locationsResolved,
+      backend: payload.backend,
+    });
+    res.json(payload);
+  } catch (error) {
+    try {
+      const fileContent = content ?? (await readRemoteTextFile(selected, remotePath)).content;
+      const locations = await pythonDefinition(selected, remotePath, fileContent, { line, character });
+      const payload = {
+        ok: true,
+        locations,
+        locationsResolved: locations.map((location) => ({
+          ...location,
+          path: lspSessions.uriToRemotePath(location.uri),
+        })),
+        backend: "jedi",
+      } as const;
+      rememberDefinitionCache(definitionCacheKey, {
+        locations: payload.locations,
+        locationsResolved: payload.locationsResolved,
+        backend: payload.backend,
+      });
+      res.json(payload);
+    } catch (fallbackError) {
+      res.status(500).json({
+        ok: false,
+        message:
+          fallbackError instanceof Error ? fallbackError.message : String(error ?? "definition request failed"),
+      });
+    }
+  }
+});
+
+app.post("/api/environments/:id/lsp/completion", async (req, res) => {
+  const selected = resolveEnvironmentRecord(loadEnvironmentRegistry().find((item) => item.id === req.params.id));
+  if (!selected) {
+    res.status(404).json({ ok: false, message: "environment not found" });
+    return;
+  }
+
+  const remotePath = typeof req.body?.path === "string" ? req.body.path : "";
+  const content = typeof req.body?.content === "string" ? req.body.content : null;
+  const line = Number.isInteger(req.body?.line) ? req.body.line : 0;
+  const character = Number.isInteger(req.body?.character) ? req.body.character : 0;
+  if (!remotePath) {
+    res.status(400).json({ ok: false, message: "file path is required" });
+    return;
+  }
+
+  try {
+    const envForFile = await resolveProjectEnvironment(selected, remotePath, content ?? undefined);
+    const session = lspSessions.getSession(envForFile);
+    const items = await retryOnTimeout(
+      () => session.completion(remotePath, { line, character }),
+      LSP_COMPLETION_TIMEOUT_MS,
+      "LSP completion",
+    );
+    res.json({
+      ok: true,
+      items,
+      backend: "pyright",
+    });
+  } catch (error) {
+    try {
+      const fileContent = content ?? (await readRemoteTextFile(selected, remotePath)).content;
+      const items = await pythonCompletion(selected, remotePath, fileContent, { line, character });
+      res.json({
+        ok: true,
+        items,
+        backend: "jedi",
+      });
+    } catch (fallbackError) {
+      res.status(500).json({
+        ok: false,
+        message:
+          fallbackError instanceof Error ? fallbackError.message : String(error ?? "completion request failed"),
+      });
+    }
+  }
+});
+
+app.listen(port, () => {
+  console.log(`Remote IDE prototype listening on http://localhost:${port}`);
+});
