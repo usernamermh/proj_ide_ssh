@@ -237,6 +237,27 @@
         padding: 14px;
       }
 
+      .env-info-row {
+        display: flex;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 10px;
+        width: 100%;
+      }
+
+      .env-info-row .env-name {
+        flex-shrink: 0;
+      }
+
+      .env-info-row .env-meta {
+        flex: 1;
+        min-width: 200px;
+      }
+
+      .env-info-row .env-actions {
+        flex-shrink: 0;
+      }
+
       .env-item.active {
         border-color: rgba(20, 95, 85, 0.3);
         background: rgba(20, 95, 85, 0.08);
@@ -274,6 +295,12 @@
         overflow: hidden;
         text-overflow: ellipsis;
         white-space: nowrap;
+        flex: 1;
+      }
+
+      .env-info-row .env-meta {
+        white-space: normal;
+        word-break: break-word;
       }
 
       .env-actions {
@@ -281,6 +308,10 @@
         gap: 8px;
         flex-wrap: wrap;
         margin-top: 8px;
+      }
+
+      .env-info-row .env-actions {
+        margin-top: 0;
       }
 
       .status-badge {
@@ -874,12 +905,10 @@
               <div class="toolbar">
                 <h2>Editor</h2>
                 <div class="toolbar-actions">
-                  <button id="refreshButton" class="secondary">Refresh</button>
                   <button id="bootstrapLspButton" class="secondary">Start LSP</button>
                   <button id="saveButton">Save</button>
                 </div>
               </div>
-              <div id="statusStrip" class="status-strip"></div>
               <div class="editor-panel">
                 <div class="current-file">
                   <strong id="currentFileLabel">No file open</strong>
@@ -1681,29 +1710,6 @@
       }
 
       function renderStatusPills(status) {
-        state.appStatus = status;
-        statusStrip.innerHTML = "";
-        const rows = [
-          `config: ${status.configPath}`,
-          `config exists: ${status.configExists ? "yes" : "no"}`,
-          `registry: ${status.registryPath}`,
-          `active env: ${state.selectedId || "idle"}`,
-        ];
-        if (state.selectedId && state.currentLspStatus) {
-          rows.push(`lsp: ${state.currentLspStatus.connected ? "connected" : "idle"}`);
-          rows.push(`analysis: ${state.currentLspStatus.initialized ? "ready" : "starting"}`);
-          rows.push(`backend: ${state.lastIntelBackend || "waiting"}`);
-          rows.push(`diagnostics: ${state.currentDiagnostics.length}`);
-          if (state.lspRecoveryInFlight) {
-            rows.push("reconnect: retrying");
-          }
-        }
-        for (const row of rows) {
-          const pill = document.createElement("div");
-          pill.className = "pill";
-          pill.textContent = row;
-          statusStrip.appendChild(pill);
-        }
         renderActiveEnvironmentSummary();
       }
 
@@ -2138,37 +2144,28 @@
               ? `resume dir ${resumeSession.currentPath}`
               : "resume fresh";
           const selectionSummary = isActive ? "connected" : isPreferredOnly ? "last used, idle" : sessionSummary;
+          const allInfo = `${env.hostName}:${env.port} | ${env.user || "unknown"} | ${env.defaultWorkspacePath || "(missing)"} | ${env.authMode} | ${usedLabel} | ${selectionSummary}`;
           item.innerHTML = `
-            <div class="env-heading">
+            <div class="env-info-row">
               <div class="env-name">${escapeHtml(env.hostAlias)}</div>
-              <span class="${probeStatus.className}" title="${escapeHtml(probeStatus.detail)}">${escapeHtml(
-                probeStatus.label.replace("status: ", ""),
-              )}</span>
+              <span class="${probeStatus.className}" title="${escapeHtml(probeStatus.detail)}">${escapeHtml(probeStatus.label.replace("status: ", ""))}</span>
+              <div class="env-meta" title="${escapeHtml(allInfo)}">${escapeHtml(allInfo)}</div>
+              <div class="env-actions">
+                <button class="switch-btn">Switch</button>
+                <button class="probe-btn secondary">${probeStatus.label.includes("probing") ? "Probing..." : "Probe"}</button>
+              </div>
             </div>
-            <div class="env-meta" title="${escapeHtml(env.hostName)}:${env.port} | ${escapeHtml(env.user || "unknown")} | ${escapeHtml(env.defaultWorkspacePath || "(missing)") }">${escapeHtml(env.hostName)}:${env.port} | ${escapeHtml(env.user || "unknown")} | ${escapeHtml(env.defaultWorkspacePath || "(missing)")} | ${escapeHtml(env.authMode)} | ${escapeHtml(usedLabel)} | ${escapeHtml(selectionSummary)}</div>
           `;
-
-          const actions = document.createElement("div");
-          actions.className = "env-actions";
-
-          const selectButton = document.createElement("button");
-          selectButton.textContent = "Switch";
-          selectButton.onclick = async () => {
+          const switchBtn = item.querySelector(".switch-btn");
+          switchBtn.onclick = async () => {
             await switchEnvironment(env);
           };
-
-          const probeButton = document.createElement("button");
-          probeButton.className = "secondary";
-          probeButton.textContent = probeStatus.label.includes("probing") ? "Probing..." : "Probe";
-          probeButton.disabled = probeStatus.label.includes("probing");
-          probeButton.onclick = async () => {
+          const probeBtn = item.querySelector(".probe-btn");
+          probeBtn.disabled = probeStatus.label.includes("probing");
+          probeBtn.onclick = async () => {
             log(`Probing ${env.hostAlias}...`);
             await probeEnvironmentStatus(env);
           };
-
-          actions.appendChild(selectButton);
-          actions.appendChild(probeButton);
-          item.appendChild(actions);
           envList.appendChild(item);
         }
       }
@@ -2221,8 +2218,7 @@
           const childEntries = entry.isDirectory ? state.explorerEntries.get(entry.path) || [] : [];
           item.innerHTML = `
             <div class="entry-row">
-              <span class="entry-toggle">${entry.isDirectory ? (isExpanded ? "▾" : "▸") : "•"}</span>
-              <div class="entry-name" title="${escapeHtml(entry.path)}">${entry.isDirectory ? "[DIR]" : "[FILE]"} ${escapeHtml(entry.name)}</div>
+              <div class="entry-name" title="${escapeHtml(entry.path)}">${entry.isDirectory ? "📁" : "📄"} ${escapeHtml(entry.name)}</div>
             </div>
           `;
           item.onclick = async () => {
@@ -2282,7 +2278,7 @@
         }
         const parts = [`${guessLanguage(path)}`, `${modelState.model.getValue().length} chars`];
         if (workspaceRoot) {
-          parts.push(`root ${workspaceRoot}`);
+          parts.push(`${workspaceRoot}`);
         }
         editorMeta.textContent = parts.join(" | ");
       }
@@ -3171,7 +3167,7 @@
           label.type = "button";
           label.className = "entry-name entry-button";
           label.title = entry.path;
-          label.textContent = `${entry.isDirectory ? "[DIR]" : "[FILE]"} ${entry.name}`;
+          label.textContent = `${entry.isDirectory ? "📁" : "📄"} ${entry.name}`;
 
           if (entry.isDirectory) {
             const onToggle = async (event) => {
@@ -3470,7 +3466,6 @@
         }
       });
 
-      document.getElementById("refreshButton").onclick = bootstrap;
       document.getElementById("bootstrapLspButton").onclick = bootstrapLsp;
       document.getElementById("saveButton").onclick = saveCurrentFile;
 
