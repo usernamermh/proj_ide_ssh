@@ -594,10 +594,11 @@
 
       .editor-panel {
         display: grid;
-        grid-template-rows: auto auto minmax(0, 1fr) 170px 180px;
+        grid-template-rows: auto auto auto minmax(0, 1fr) auto;
         gap: 12px;
         min-height: 0;
         flex: 1;
+        position: relative;
       }
 
       .loading-note {
@@ -820,6 +821,86 @@
         word-break: break-word;
       }
 
+      .terminal-panel {
+        display: none;
+        position: absolute;
+        left: 0;
+        right: 0;
+        bottom: 0;
+        z-index: 8;
+        grid-template-rows: auto auto minmax(0, 1fr) auto;
+        gap: 8px;
+        min-height: 180px;
+        max-height: 185px;
+        padding: 10px;
+        border: 1px solid var(--line);
+        border-radius: 16px;
+        background: rgba(255, 252, 247, 0.96);
+        box-shadow: 0 20px 36px rgba(24, 20, 14, 0.18);
+      }
+
+      .terminal-panel.visible {
+        display: grid;
+      }
+
+      .terminal-bar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+      }
+
+      .terminal-tabs {
+        display: flex;
+        gap: 8px;
+        overflow: auto;
+      }
+
+      .terminal-tab {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        padding: 6px 10px;
+        border: 1px solid var(--line);
+        border-radius: 999px;
+        background: rgba(255, 255, 255, 0.72);
+        cursor: pointer;
+        font-size: 12px;
+      }
+
+      .terminal-tab.active {
+        border-color: rgba(20, 95, 85, 0.35);
+        background: rgba(20, 95, 85, 0.1);
+      }
+
+      .terminal-output {
+        margin: 0;
+        padding: 10px 12px;
+        overflow: auto;
+        border-radius: 12px;
+        background: #1b1d21;
+        color: #d6deeb;
+        min-height: 88px;
+        max-height: 122px;
+        font: 12px/1.45 Consolas, "Cascadia Mono", monospace;
+        white-space: pre-wrap;
+      }
+
+      .terminal-form {
+        display: flex;
+        gap: 8px;
+      }
+
+      .terminal-input {
+        flex: 1 1 auto;
+        min-width: 0;
+        border: 1px solid var(--line);
+        border-radius: 10px;
+        padding: 8px 10px;
+        background: rgba(255, 255, 255, 0.82);
+        font: 13px/1.3 Consolas, "Cascadia Mono", monospace;
+      }
+
       @media (max-width: 900px) {
         .conflict-compare {
           grid-template-columns: 1fr;
@@ -910,6 +991,7 @@
               <div class="toolbar">
                 <h2>Editor</h2>
                 <div class="toolbar-actions">
+                  <button id="toggleTerminalsButton" class="secondary">Terminals</button>
                   <button id="bootstrapLspButton" class="secondary">Start LSP</button>
                   <button id="saveButton">Save</button>
                 </div>
@@ -920,17 +1002,21 @@
                   <div id="editorMeta" class="mini">Pick a file from the remote explorer.</div>
                 </div>
                 <div id="tabsBar" class="tabs-bar"></div>
+                <div id="terminalPanel" class="terminal-panel">
+                  <div class="terminal-bar">
+                    <div id="terminalTabs" class="terminal-tabs"></div>
+                    <button id="newTerminalButton" class="secondary">New Terminal</button>
+                  </div>
+                  <pre id="terminalOutput" class="terminal-output">(no terminal output)</pre>
+                  <div class="terminal-form">
+                    <input id="terminalInput" class="terminal-input" type="text" placeholder="Enter a remote shell command" />
+                    <button id="terminalRunButton">Run</button>
+                  </div>
+                </div>
                 <div id="conflictPanel" class="conflict-panel"></div>
                 <div id="editor"></div>
                 <div id="diagnosticsPanel" class="diagnostics-panel" style="display:none"></div>
-                                <div style="display:flex;flex-direction:column;gap:6px;padding:8px 10px;background:rgba(255,255,255,0.5);border-radius:12px;font-size:12px">
-                                  <div style="display:flex;gap:8px">
-                                    <input type="text" id="miniTermInput" placeholder="cmd..." style="flex:1;padding:4px 8px;border:1px solid var(--line);border-radius:6px;font-size:12px" />
-                                    <button id="miniTermRun" style="padding:4px 12px;border:none;border-radius:6px;background:var(--accent);color:#fff;cursor:pointer;font-size:12px">Run</button>
-                                  </div>
-                                  <div id="miniTermOutput" style="padding:6px 8px;background:#1e1e1e;color:#d4d4d4;border-radius:6px;max-height:150px;overflow:auto;white-space:pre-wrap;font-size:11px;font-family:Consolas,monospace">output</div>
-                                </div>
-                                <pre id="output">Ready. Import environments to begin.</pre>
+                <pre id="output">Ready. Import environments to begin.</pre>
               </div>
             </div>
           </div>
@@ -976,6 +1062,9 @@
         expandedDirs: new Set(),
         loadingDirs: new Set(),
         definitionCache: new Map(),
+        terminalsVisible: false,
+        terminalsByEnv: new Map(),
+        activeTerminalByEnv: new Map(),
       };
 
       const ENV_SESSION_STORAGE_KEY = "remote-ide.environment-sessions.v1";
@@ -995,12 +1084,17 @@
       const conflictPanel = document.getElementById("conflictPanel");
       const saveButton = document.getElementById("saveButton");
       const bootstrapLspButton = document.getElementById("bootstrapLspButton");
+      const toggleTerminalsButton = document.getElementById("toggleTerminalsButton");
       const diagnosticsPanel = document.getElementById("diagnosticsPanel");
       const refreshStatusesButton = document.getElementById("refreshStatusesButton");
       const editorContainer = document.getElementById("editor");
-            const miniTermInput = document.getElementById("miniTermInput");
-            const miniTermRun = document.getElementById("miniTermRun");
-            const miniTermOutput = document.getElementById("miniTermOutput");
+      const terminalPanel = document.getElementById("terminalPanel");
+      const terminalTabs = document.getElementById("terminalTabs");
+      const terminalCwd = document.getElementById("terminalCwd");
+      const terminalOutput = document.getElementById("terminalOutput");
+      const terminalInput = document.getElementById("terminalInput");
+      const terminalRunButton = document.getElementById("terminalRunButton");
+      const newTerminalButton = document.getElementById("newTerminalButton");
             let monacoAmdRequire = null;
 
             function createEmptySessionState() {
@@ -1197,6 +1291,146 @@
           return;
         }
         output.textContent = `${message}\n\n${JSON.stringify(payload, null, 2)}`;
+      }
+
+      function getTerminalSessions(envId = state.selectedId) {
+        if (!envId) {
+          return [];
+        }
+        return state.terminalsByEnv.get(envId) || [];
+      }
+
+      function getActiveTerminal(envId = state.selectedId) {
+        if (!envId) {
+          return null;
+        }
+        const terminals = getTerminalSessions(envId);
+        const activeId = state.activeTerminalByEnv.get(envId);
+        return terminals.find((item) => item.id === activeId) || terminals[0] || null;
+      }
+
+      function renderTerminalPanel() {
+        const visible = state.terminalsVisible && !!state.selectedId;
+        terminalPanel.classList.toggle("visible", visible);
+        toggleTerminalsButton.textContent = visible ? "Hide Terminals" : "Terminals";
+        if (!visible) {
+          return;
+        }
+        const terminals = getTerminalSessions();
+        const active = getActiveTerminal();
+        terminalTabs.innerHTML = "";
+        for (const terminal of terminals) {
+          const button = document.createElement("button");
+          button.type = "button";
+          button.className = `terminal-tab ${terminal.id === active?.id ? "active" : ""}`.trim();
+          button.textContent = terminal.label;
+          button.onclick = () => {
+            state.activeTerminalByEnv.set(state.selectedId, terminal.id);
+            renderTerminalPanel();
+          };
+          terminalTabs.appendChild(button);
+        }
+        terminalCwd.textContent = active ? `cwd: ${active.cwd}` : "No terminal selected.";
+        terminalInput.disabled = !active || active.running;
+        terminalRunButton.disabled = !active || active.running;
+        if (active && !active.running) {
+          requestAnimationFrame(() => terminalInput.focus());
+        }
+      }
+
+      function ensureTerminalForCurrentEnvironment() {
+        if (!state.selectedId) {
+          return null;
+        }
+        const terminals = getTerminalSessions();
+        if (terminals.length) {
+          return getActiveTerminal();
+        }
+        const env = state.environments.find((item) => item.id === state.selectedId);
+        const terminal = {
+          id: `${Date.now()}-${Math.random().toString(16).slice(2, 8)}`,
+          label: `Term ${terminals.length + 1}`,
+          cwd: state.currentPath || env?.defaultWorkspacePath || "/",
+          output: [`Connected to ${env?.hostAlias || "environment"}.`],
+          running: false,
+        };
+        state.terminalsByEnv.set(state.selectedId, [terminal]);
+        state.activeTerminalByEnv.set(state.selectedId, terminal.id);
+        return terminal;
+      }
+
+      function addTerminalForCurrentEnvironment() {
+        if (!state.selectedId) {
+          return;
+        }
+        const env = state.environments.find((item) => item.id === state.selectedId);
+        const terminals = [...getTerminalSessions()];
+        const terminal = {
+          id: `${Date.now()}-${Math.random().toString(16).slice(2, 8)}`,
+          label: `Term ${terminals.length + 1}`,
+          cwd: state.currentPath || env?.defaultWorkspacePath || "/",
+          output: [`Connected to ${env?.hostAlias || "environment"}.`],
+          running: false,
+        };
+        terminals.push(terminal);
+        state.terminalsByEnv.set(state.selectedId, terminals);
+        state.activeTerminalByEnv.set(state.selectedId, terminal.id);
+        renderTerminalPanel();
+      }
+
+      async function refreshExplorerAfterTerminalCommand(paths = []) {
+        if (!state.selectedId || !state.currentPath) {
+          return;
+        }
+        const targets = new Set([state.currentPath, ...state.expandedDirs, ...paths]);
+        for (const path of targets) {
+          if (!path) {
+            continue;
+          }
+          try {
+            const entries = await fetchDirectoryEntries(path);
+            state.explorerEntries.set(path, entries);
+          } catch (_error) {
+            state.explorerEntries.delete(path);
+          }
+        }
+        renderExplorer();
+      }
+
+      async function runActiveTerminalCommand() {
+        if (!state.selectedId) {
+          terminalOutput.textContent = "Select an environment first.";
+          return;
+        }
+        const terminal = getActiveTerminal();
+        const command = (terminalInput.value || "").trim();
+        if (!terminal || !command) {
+          return;
+        }
+        terminal.running = true;
+        terminal.output.push(`${terminal.cwd}$ ${command}`);
+        terminalInput.value = "";
+        renderTerminalPanel();
+        try {
+          const result = await postJson(`/api/environments/${encodeURIComponent(state.selectedId)}/terminal/exec`, {
+            command,
+            cwd: terminal.cwd,
+          });
+          terminal.cwd = result.cwd || terminal.cwd;
+          terminal.output.push(result.output || "(empty)");
+          if (typeof result.exitCode === "number" && result.exitCode !== 0) {
+            terminal.output.push(`[exit ${result.exitCode}]`);
+          }
+          if (result.mutates) {
+            await refreshExplorerAfterTerminalCommand(result.refreshDirectories || []);
+          }
+        } catch (error) {
+          terminal.output.push(String(error));
+        } finally {
+          terminal.running = false;
+          renderTerminalPanel();
+          requestAnimationFrame(() => terminalInput.focus());
+        }
       }
 
       function environmentSearchText(env) {
@@ -2086,6 +2320,9 @@
           result.selected.defaultWorkspacePath || null,
         );
         state.currentPath = restoredSession.currentPath || result.selected.defaultWorkspacePath || null;
+        if (state.terminalsVisible) {
+          ensureTerminalForCurrentEnvironment();
+        }
         log("Selected environment", result.selected);
         await refreshEnvironments({ warmStatuses: false });
         void probeEnvironmentStatus(result.selected, { quiet: true });
@@ -2289,6 +2526,7 @@
         explorer.innerHTML = "";
         currentPath.textContent = state.currentPath || "No environment selected";
         renderActiveEnvironmentSummary();
+        renderTerminalPanel();
         if (!state.selectedId) {
           explorer.innerHTML = '<div class="muted">Select an environment first.</div>';
           return;
@@ -3440,6 +3678,7 @@
         void prewarmMonaco();
         renderTabs();
         renderDiagnostics();
+        renderTerminalPanel();
         const status = await getJson("/api/status");
         renderStatusPills(status);
         startLspStatusPolling();
@@ -3489,45 +3728,49 @@
       });
 
       document.getElementById("bootstrapLspButton").onclick = bootstrapLsp;
-            document.getElementById("saveButton").onclick = saveCurrentFile;
+      document.getElementById("saveButton").onclick = saveCurrentFile;
+      toggleTerminalsButton.onclick = () => {
+        state.terminalsVisible = !state.terminalsVisible;
+        if (state.terminalsVisible) {
+          ensureTerminalForCurrentEnvironment();
+        }
+        renderTerminalPanel();
+      };
+      newTerminalButton.onclick = () => {
+        addTerminalForCurrentEnvironment();
+      };
+      terminalRunButton.onclick = () => {
+        void runActiveTerminalCommand();
+      };
+      terminalInput.addEventListener("keydown", (event) => {
+        if (event.key === "Enter" && !event.shiftKey) {
+          event.preventDefault();
+          void runActiveTerminalCommand();
+        }
+      });
 
-            // Mini Terminal
-            const mti = document.getElementById("miniTermInput");
-            const mtr = document.getElementById("miniTermRun");
-            const mto = document.getElementById("miniTermOutput");
-            async function runMiniCmd() {
-              const cmd = mti.value.trim();
-              if (!cmd || !state.selectedId) { mto.textContent = !state.selectedId?"No env":"Enter cmd"; return; }
-              mto.textContent = "..."; mtr.disabled = true;
-              try {
-                const r = await fetch(`/api/environments/${encodeURIComponent(state.selectedId)}/exec`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({command:cmd})});
-                const j = await r.json();
-                mto.textContent = j.ok ? (j.output||"(empty)") : j.message;
-              } catch(e){ mto.textContent = String(e); }
-              mtr.disabled = false;
-            }
-            mtr.onclick = runMiniCmd;
-            mti.addEventListener("keydown",e=>{if(e.key==="Enter")runMiniCmd()});
+      // Responsive grid
+      const wg = document.querySelector(".workspace-grid");
+      if (wg) wg.style.gridTemplateColumns = "minmax(180px, 22vw) minmax(0, 1fr)";
 
-            // Responsive grid
-            const wg = document.querySelector('.workspace-grid');
-            if(wg)wg.style.gridTemplateColumns = 'minmax(180px, 22vw) minmax(0, 1fr)';
+      // Handle resize
+      window.addEventListener("resize", () => {
+        if (!wg) {
+          return;
+        }
+        if (window.innerWidth <= 800) {
+          wg.style.gridTemplateColumns = "1fr";
+          wg.style.gridTemplateRows = "auto 1fr";
+        } else if (window.innerWidth <= 1000) {
+          wg.style.gridTemplateColumns = "minmax(150px, 18vw) minmax(0, 1fr)";
+          wg.style.gridTemplateRows = "";
+        } else {
+          wg.style.gridTemplateColumns = "minmax(180px, 22vw) minmax(0, 1fr)";
+          wg.style.gridTemplateRows = "";
+        }
+      });
 
-            // Handle resize
-            window.addEventListener('resize',()=>{
-              if(window.innerWidth<=800){
-                wg.style.gridTemplateColumns='1fr';
-                wg.style.gridTemplateRows='auto 1fr';
-              }else if(window.innerWidth<=1000){
-                wg.style.gridTemplateColumns='minmax(150px, 18vw) minmax(0, 1fr)';
-                wg.style.gridTemplateRows='';
-              }else{
-                wg.style.gridTemplateColumns='minmax(180px, 22vw) minmax(0, 1fr)';
-                wg.style.gridTemplateRows='';
-              }
-            });
-
-            window.addEventListener("beforeunload", () => {
+      window.addEventListener("beforeunload", () => {
         persistSelectedEnvironmentSession();
       });
 

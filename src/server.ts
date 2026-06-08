@@ -2,6 +2,7 @@ import express from "express";
 import { createHash } from "node:crypto";
 import { readFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
+import { dirname as posixDirname, isAbsolute as isAbsolutePosix, normalize as normalizePosix, resolve as resolvePosix } from "node:path/posix";
 import {
   DEFAULT_REGISTRY_PATH,
   loadEnvironmentRegistry,
@@ -25,12 +26,13 @@ import { hasSecret, readSecret, storeSecret } from "./core/secretStore";
 import { parseSshConfigFile } from "./core/sshConfig";
 import { getPerfLogPath, perfLog } from "./core/perfLog";
 import { EnvironmentRecord, EnvironmentSessionState } from "./core/types";
-import { detectPythonWorkspaceRoot, extractPythonImportRoots, runRemoteCommand } from "./core/remoteWorkspace";
+import { detectPythonWorkspaceRoot, extractPythonImportRoots, runRemoteCommand, runRemoteShellCommand } from "./core/remoteWorkspace";
 
 const app = express();
 const port = Number.parseInt(process.env.PORT ?? "3060", 10);
 const defaultConfigPath = process.env.SSH_CONFIG_PATH ?? "C:\\Users\\YZS\\.ssh\\config_common.txt";
 const sftpIdleTimeoutMs = Number.parseInt(process.env.REMOTE_IDE_SFTP_IDLE_TIMEOUT_MS ?? "900000", 10);
+const directoryCacheTtlMs = Number.parseInt(process.env.REMOTE_IDE_DIRECTORY_CACHE_TTL_MS ?? "5000", 10);
 const LSP_HOVER_TIMEOUT_MS = 5000;
 const LSP_DEFINITION_TIMEOUT_MS = 8000;
 const LSP_COMPLETION_TIMEOUT_MS = 3500;
@@ -48,6 +50,13 @@ const definitionCache = new Map<
   }
 >();
 const DEFINITION_CACHE_LIMIT = 256;
+const directoryCache = new Map<
+  string,
+  {
+    fetchedAt: number;
+    entries: Awaited<ReturnType<typeof listRemoteDirectory>>;
+  }
+>();
 
 function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
   return new Promise<T>((resolve, reject) => {
@@ -144,6 +153,90 @@ function defaultLspStatus(workspacePath = ""): Record<string, unknown> {
     lastError: "",
     openDocuments: [],
   };
+}
+
+function makeDirectoryCacheKey(environmentId: string, remotePath: string): string {
+  return `${environmentId}::${remotePath}`;
+}
+
+function getCachedDirectoryEntries(environmentId: string, remotePath: string) {
+  const key = makeDirectoryCacheKey(environmentId, remotePath);
+  const cached = directoryCache.get(key);
+  if (!cached) {
+    return null;
+  }
+  if (Date.now() - cached.fetchedAt > directoryCacheTtlMs) {
+    directoryCache.delete(key);
+    return null;
+  }
+  return cached.entries;
+}
+
+function setCachedDirectoryEntries(
+  environmentId: string,
+  remotePath: string,
+  entries: Awaited<ReturnType<typeof listRemoteDirectory>>,
+): void {
+  directoryCache.set(makeDirectoryCacheKey(environmentId, remotePath), {
+    fetchedAt: Date.now(),
+    entries,
+  });
+}
+
+function invalidateDirectoryCachePath(environmentId: string, remotePath: string): void {
+  const key = makeDirectoryCacheKey(environmentId, remotePath);
+  if (directoryCache.delete(key)) {
+    perfLog("server.directory.cache.invalidate", {
+      environmentId,
+      remotePath,
+    });
+  }
+}
+
+function normalizeCommandPath(baseDir: string, maybePath: string): string {
+  const trimmed = maybePath.trim();
+  if (!trimmed) {
+    return baseDir;
+  }
+  return isAbsolutePosix(trimmed) ? normalizePosix(trimmed) : normalizePosix(resolvePosix(baseDir, trimmed));
+}
+
+function inferMutationDirectories(command: string, cwd: string, nextCwd: string): string[] {
+  const dirs = new Set<string>([cwd, nextCwd]);
+  const trimmed = command.trim();
+  const patterns = [
+    { regex: /(?:^|[;&|]\s*)(mkdir|touch|rm|rmdir|mv|rename|cp|install)\s+([^\s"'`;|&]+)/g, parentOnly: true },
+    { regex: /(?:^|[;&|]\s*)(vim|vi|nano)\s+([^\s"'`;|&]+)/g, parentOnly: true },
+    { regex: /(?:^|[;&|]\s*)cat\s+>>?\s*([^\s"'`;|&]+)/g, parentOnly: true },
+  ];
+  for (const pattern of patterns) {
+    for (const match of trimmed.matchAll(pattern.regex)) {
+      const rawPath = match[2] ?? match[1];
+      if (!rawPath) {
+        continue;
+      }
+      const normalized = normalizeCommandPath(cwd, rawPath);
+      dirs.add(pattern.parentOnly ? posixDirname(normalized) : normalized);
+    }
+  }
+  return [...dirs].filter(Boolean);
+}
+
+function commandLikelyMutatesFilesystem(command: string): boolean {
+  return /(?:^|[;&|]\s*)(mkdir|touch|rm|rmdir|mv|rename|cp|install|vim|vi|nano)\b|cat\s+>>?|echo\s+.+>>?/.test(command);
+}
+
+function refreshDirectoryCacheForPath(
+  environmentId: string,
+  remotePath: string,
+  entries: Awaited<ReturnType<typeof listRemoteDirectory>>,
+): void {
+  setCachedDirectoryEntries(environmentId, remotePath, entries);
+  perfLog("server.directory.cache.refresh", {
+    environmentId,
+    remotePath,
+    entryCount: entries.length,
+  });
 }
 
 function applyNoStore(res: express.Response): void {
@@ -277,6 +370,7 @@ app.get("/api/status", (_req, res) => {
     sessionStorePath: DEFAULT_SESSION_STORE_PATH,
     perfLogPath: getPerfLogPath(),
     sftpIdleTimeoutMs,
+    directoryCacheTtlMs,
     configExists: existsSync(defaultConfigPath),
   });
 });
@@ -422,7 +516,29 @@ app.get("/api/environments/:id/files", async (req, res) => {
 
   try {
     const startedAt = Date.now();
+    const cachedEntries = getCachedDirectoryEntries(selected.id, remotePath);
+    if (cachedEntries) {
+      perfLog("server.directory.cache.hit", {
+        environmentId: selected.id,
+        hostAlias: selected.hostAlias,
+        remotePath,
+        entryCount: cachedEntries.length,
+      });
+      res.json({
+        ok: true,
+        path: remotePath,
+        entries: cachedEntries,
+        cached: true,
+      });
+      return;
+    }
+    perfLog("server.directory.cache.miss", {
+      environmentId: selected.id,
+      hostAlias: selected.hostAlias,
+      remotePath,
+    });
     const entries = await listRemoteDirectory(selected, remotePath);
+    setCachedDirectoryEntries(selected.id, remotePath, entries);
     perfLog("server.directory.list", {
       environmentId: selected.id,
       hostAlias: selected.hostAlias,
@@ -1022,6 +1138,70 @@ app.post("/api/environments/:id/lsp/completion", async (req, res) => {
       });
     }
   }
+  });
+
+  app.post("/api/environments/:id/terminal/exec", async (req, res) => {
+    const selected = resolveEnvironmentRecord(loadEnvironmentRegistry().find((item) => item.id === req.params.id));
+    if (!selected) {
+      res.status(404).json({ ok: false, message: "environment not found" });
+      return;
+    }
+
+    const command = typeof req.body?.command === "string" ? req.body.command : "";
+    const cwd = typeof req.body?.cwd === "string" ? req.body.cwd : selected.defaultWorkspacePath || "/";
+    if (!command) {
+      res.status(400).json({ ok: false, message: "command is required" });
+      return;
+    }
+
+    const startedAt = Date.now();
+    try {
+      const result = await runRemoteShellCommand(selected, command, cwd);
+      const mutates = commandLikelyMutatesFilesystem(command);
+      const refreshDirectories = mutates ? inferMutationDirectories(command, cwd, result.cwd) : [];
+      if (mutates) {
+        for (const path of refreshDirectories) {
+          try {
+            const entries = await listRemoteDirectory(selected, path);
+            refreshDirectoryCacheForPath(selected.id, path, entries);
+          } catch {
+            invalidateDirectoryCachePath(selected.id, path);
+          }
+        }
+      }
+      perfLog("server.terminal.exec", {
+        environmentId: selected.id,
+        hostAlias: selected.hostAlias,
+        cwd,
+        nextCwd: result.cwd,
+        exitCode: result.exitCode,
+        mutates,
+        refreshDirectories,
+        elapsedMs: Date.now() - startedAt,
+        command,
+      });
+      res.json({
+        ok: true,
+        output: result.output,
+        cwd: result.cwd,
+        exitCode: result.exitCode,
+        mutates,
+        refreshDirectories,
+      });
+    } catch (error) {
+      perfLog("server.terminal.exec.error", {
+        environmentId: selected.id,
+        hostAlias: selected.hostAlias,
+        cwd,
+        command,
+        elapsedMs: Date.now() - startedAt,
+        message: error instanceof Error ? error.message : "terminal command execution failed",
+      });
+      res.status(500).json({
+        ok: false,
+        message: error instanceof Error ? error.message : "terminal command execution failed",
+      });
+    }
   });
 
   app.post("/api/environments/:id/exec", async (req, res) => {

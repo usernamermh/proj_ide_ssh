@@ -57,6 +57,82 @@ export function runRemoteCommand(environment: EnvironmentRecord, command: string
   });
 }
 
+export interface RemoteShellCommandResult {
+  output: string;
+  cwd: string;
+  exitCode: number;
+}
+
+export function runRemoteShellCommand(
+  environment: EnvironmentRecord,
+  command: string,
+  cwd?: string | null,
+): Promise<RemoteShellCommandResult> {
+  return new Promise((resolve, reject) => {
+    const conn = new Client();
+    const startDir = cwd || environment.defaultWorkspacePath || "~";
+    const cwdMarker = "__CODEX_PWD__";
+    const exitMarker = "__CODEX_EXIT__";
+    const script = [
+      `TARGET_DIR=${shellEscape(startDir)}`,
+      `if [ -d "$TARGET_DIR" ]; then cd "$TARGET_DIR"; fi`,
+      `{`,
+      command,
+      `}`,
+      `CODE=$?`,
+      `printf '\\n${cwdMarker}%s\\n' "$PWD"`,
+      `printf '${exitMarker}%s\\n' "$CODE"`,
+      "exit 0",
+    ].join("\n");
+
+    conn
+      .on("ready", () => {
+        conn.exec(`bash -lc ${shellEscape(script)}`, (error, stream) => {
+          if (error || !stream) {
+            conn.end();
+            reject(error ?? new Error("failed to run remote shell command"));
+            return;
+          }
+          let stdout = "";
+          let stderr = "";
+          stream.on("data", (chunk: Buffer) => {
+            stdout += chunk.toString("utf8");
+          });
+          stream.stderr.on("data", (chunk: Buffer) => {
+            stderr += chunk.toString("utf8");
+          });
+          stream.on("close", () => {
+            conn.end();
+            const combined = `${stdout}${stderr}`;
+            const cwdMatch = combined.match(new RegExp(`${cwdMarker}([^\\n]*)`));
+            const exitMatch = combined.match(new RegExp(`${exitMarker}([^\\n]*)`));
+            const cleaned = combined
+              .replace(new RegExp(`\\n?${cwdMarker}[^\\n]*\\n?`, "g"), "")
+              .replace(new RegExp(`\\n?${exitMarker}[^\\n]*\\n?`, "g"), "")
+              .trimEnd();
+            resolve({
+              output: cleaned,
+              cwd: cwdMatch?.[1]?.trim() || startDir,
+              exitCode: Number.parseInt(exitMatch?.[1] ?? "1", 10),
+            });
+          });
+        });
+      })
+      .on("error", (error: Error) => {
+        reject(error);
+      })
+      .connect({
+        host: environment.hostName,
+        port: environment.port,
+        username: environment.user,
+        password: environment.importedPassword || undefined,
+        readyTimeout: 8000,
+        tryKeyboard: Boolean(environment.importedPassword),
+        keepaliveInterval: 1000,
+      });
+  });
+}
+
 function parentDir(path: string): string {
   const normalized = path.replace(/\/+$/, "");
   const index = normalized.lastIndexOf("/");
