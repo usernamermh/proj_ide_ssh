@@ -1,4 +1,5 @@
 import { Client, FileEntry, SFTPWrapper } from "ssh2";
+import { perfLog } from "./perfLog";
 import { EnvironmentRecord, RemoteFileMetadata, RemoteFileWriteResult, RemoteTextFile } from "./types";
 
 export interface RemoteDirectoryEntry {
@@ -8,24 +9,117 @@ export interface RemoteDirectoryEntry {
   size: number;
 }
 
+interface SftpSession {
+  conn: Client;
+  sftp: SFTPWrapper;
+  idleTimer?: NodeJS.Timeout;
+}
+
+const SFTP_IDLE_TIMEOUT_MS = Number.parseInt(process.env.REMOTE_IDE_SFTP_IDLE_TIMEOUT_MS ?? "900000", 10);
+const sftpSessionCache = new Map<string, Promise<SftpSession>>();
+
+function environmentCacheKey(environment: EnvironmentRecord): string {
+  return `${environment.user}@${environment.hostName}:${environment.port}`;
+}
+
+function disposeCachedSession(cacheKey: string, session: SftpSession): void {
+  if (session.idleTimer) {
+    clearTimeout(session.idleTimer);
+    session.idleTimer = undefined;
+  }
+  sftpSessionCache.delete(cacheKey);
+  perfLog("remoteFs.connectSftp.idleDispose", {
+    cacheKey,
+    idleTimeoutMs: SFTP_IDLE_TIMEOUT_MS,
+  });
+  session.conn.end();
+}
+
+function scheduleSessionDisposal(cacheKey: string, session: SftpSession): void {
+  if (session.idleTimer) {
+    clearTimeout(session.idleTimer);
+  }
+  session.idleTimer = setTimeout(() => {
+    disposeCachedSession(cacheKey, session);
+  }, SFTP_IDLE_TIMEOUT_MS);
+}
+
 function connectSftp(environment: EnvironmentRecord, timeoutMs = 8000): Promise<{
   conn: Client;
   sftp: SFTPWrapper;
 }> {
-  return new Promise((resolve, reject) => {
+  const cacheKey = environmentCacheKey(environment);
+  const cached = sftpSessionCache.get(cacheKey);
+  if (cached) {
+    return cached.then((session) => {
+      if (session.idleTimer) {
+        clearTimeout(session.idleTimer);
+        session.idleTimer = undefined;
+      }
+      perfLog("remoteFs.connectSftp.reuse", {
+        hostAlias: environment.hostAlias,
+        hostName: environment.hostName,
+        port: environment.port,
+        user: environment.user,
+      });
+      return {
+        conn: session.conn,
+        sftp: session.sftp,
+      };
+    });
+  }
+
+  const pending = new Promise<SftpSession>((resolve, reject) => {
+    const startedAt = Date.now();
     const conn = new Client();
     conn
       .on("ready", () => {
         conn.sftp((error, sftp) => {
           if (error || !sftp) {
+            perfLog("remoteFs.connectSftp.error", {
+              hostAlias: environment.hostAlias,
+              hostName: environment.hostName,
+              port: environment.port,
+              user: environment.user,
+              elapsedMs: Date.now() - startedAt,
+              stage: "sftp",
+              message: error?.message ?? "failed to initialize sftp",
+            });
             conn.end();
             reject(error ?? new Error("failed to initialize sftp"));
             return;
           }
-          resolve({ conn, sftp });
+          const session: SftpSession = { conn, sftp };
+          conn.on("close", () => {
+            sftpSessionCache.delete(cacheKey);
+            perfLog("remoteFs.connectSftp.closed", {
+              hostAlias: environment.hostAlias,
+              hostName: environment.hostName,
+              port: environment.port,
+              user: environment.user,
+            });
+          });
+          perfLog("remoteFs.connectSftp", {
+            hostAlias: environment.hostAlias,
+            hostName: environment.hostName,
+            port: environment.port,
+            user: environment.user,
+            elapsedMs: Date.now() - startedAt,
+          });
+          resolve(session);
         });
       })
       .on("error", (error: Error) => {
+        sftpSessionCache.delete(cacheKey);
+        perfLog("remoteFs.connectSftp.error", {
+          hostAlias: environment.hostAlias,
+          hostName: environment.hostName,
+          port: environment.port,
+          user: environment.user,
+          elapsedMs: Date.now() - startedAt,
+          stage: "connect",
+          message: error.message,
+        });
         reject(error);
       })
       .connect({
@@ -35,9 +129,15 @@ function connectSftp(environment: EnvironmentRecord, timeoutMs = 8000): Promise<
         password: environment.importedPassword || undefined,
         readyTimeout: timeoutMs,
         tryKeyboard: Boolean(environment.importedPassword),
-        keepaliveInterval: 1000,
+        keepaliveInterval: 5000,
+        keepaliveCountMax: 3,
       });
   });
+  sftpSessionCache.set(cacheKey, pending);
+  return pending.then((session) => ({
+    conn: session.conn,
+    sftp: session.sftp,
+  }));
 }
 
 function attrsToMetadata(attrs: { size?: number; mtime?: number }): RemoteFileMetadata {
@@ -69,8 +169,11 @@ export async function listRemoteDirectory(
   environment: EnvironmentRecord,
   remotePath: string,
 ): Promise<RemoteDirectoryEntry[]> {
+  const startedAt = Date.now();
+  const cacheKey = environmentCacheKey(environment);
   const { conn, sftp } = await connectSftp(environment);
   try {
+    const readdirStartedAt = Date.now();
     const entries = await new Promise<FileEntry[]>((resolve, reject) => {
       sftp.readdir(remotePath, (error, list) => {
         if (error || !list) {
@@ -79,6 +182,13 @@ export async function listRemoteDirectory(
         }
         resolve(list);
       });
+    });
+    perfLog("remoteFs.readdir", {
+      hostAlias: environment.hostAlias,
+      remotePath,
+      entryCount: entries.length,
+      readdirElapsedMs: Date.now() - readdirStartedAt,
+      totalElapsedMs: Date.now() - startedAt,
     });
 
     return entries
@@ -91,7 +201,12 @@ export async function listRemoteDirectory(
         return a.name.localeCompare(b.name);
       });
   } finally {
-    conn.end();
+    const session = await sftpSessionCache.get(cacheKey);
+    if (session?.conn === conn) {
+      scheduleSessionDisposal(cacheKey, session);
+    } else {
+      conn.end();
+    }
   }
 }
 
@@ -99,9 +214,14 @@ export async function readRemoteTextFile(
   environment: EnvironmentRecord,
   remotePath: string,
 ): Promise<RemoteTextFile> {
+  const startedAt = Date.now();
+  const cacheKey = environmentCacheKey(environment);
   const { conn, sftp } = await connectSftp(environment);
   try {
+    const statStartedAt = Date.now();
     const metadata = await statRemotePath(environment, remotePath, sftp);
+    const statElapsedMs = Date.now() - statStartedAt;
+    const readStartedAt = Date.now();
     const content = await new Promise<string>((resolve, reject) => {
       const chunks: Buffer[] = [];
       const stream = sftp.createReadStream(remotePath, { encoding: "utf8" });
@@ -111,6 +231,14 @@ export async function readRemoteTextFile(
       stream.on("error", (error: Error) => reject(error));
       stream.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
     });
+    perfLog("remoteFs.readFile", {
+      hostAlias: environment.hostAlias,
+      remotePath,
+      size: metadata.size,
+      statElapsedMs,
+      readElapsedMs: Date.now() - readStartedAt,
+      totalElapsedMs: Date.now() - startedAt,
+    });
 
     return {
       path: remotePath,
@@ -118,7 +246,12 @@ export async function readRemoteTextFile(
       metadata,
     };
   } finally {
-    conn.end();
+    const session = await sftpSessionCache.get(cacheKey);
+    if (session?.conn === conn) {
+      scheduleSessionDisposal(cacheKey, session);
+    } else {
+      conn.end();
+    }
   }
 }
 
@@ -158,6 +291,7 @@ export async function writeRemoteTextFile(
   remotePath: string,
   content: string,
 ): Promise<RemoteFileWriteResult> {
+  const cacheKey = environmentCacheKey(environment);
   const { conn, sftp } = await connectSftp(environment);
   try {
     const bytesWritten = Buffer.byteLength(content, "utf8");
@@ -177,6 +311,11 @@ export async function writeRemoteTextFile(
       modifiedTimeMs: (await statRemotePath(environment, remotePath, sftp)).modifiedTimeMs,
     };
   } finally {
-    conn.end();
+    const session = await sftpSessionCache.get(cacheKey);
+    if (session?.conn === conn) {
+      scheduleSessionDisposal(cacheKey, session);
+    } else {
+      conn.end();
+    }
   }
 }

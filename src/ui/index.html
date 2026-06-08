@@ -139,7 +139,8 @@
 
       .workspace-card,
       .editor-card {
-        height: var(--workspace-height);
+        height: auto;
+        min-height: var(--workspace-height);
         max-height: var(--workspace-height);
         overflow: hidden;
       }
@@ -672,7 +673,7 @@
 
       #editor {
         width: 100%;
-        min-height: 400px;
+        min-height: 510px;
         border: 1px solid var(--line);
         border-radius: 18px;
         overflow: hidden;
@@ -921,8 +922,15 @@
                 <div id="tabsBar" class="tabs-bar"></div>
                 <div id="conflictPanel" class="conflict-panel"></div>
                 <div id="editor"></div>
-                <div id="diagnosticsPanel" class="diagnostics-panel"></div>
-                <pre id="output">Ready. Import environments to begin.</pre>
+                <div id="diagnosticsPanel" class="diagnostics-panel" style="display:none"></div>
+                                <div style="display:flex;flex-direction:column;gap:6px;padding:8px 10px;background:rgba(255,255,255,0.5);border-radius:12px;font-size:12px">
+                                  <div style="display:flex;gap:8px">
+                                    <input type="text" id="miniTermInput" placeholder="cmd..." style="flex:1;padding:4px 8px;border:1px solid var(--line);border-radius:6px;font-size:12px" />
+                                    <button id="miniTermRun" style="padding:4px 12px;border:none;border-radius:6px;background:var(--accent);color:#fff;cursor:pointer;font-size:12px">Run</button>
+                                  </div>
+                                  <div id="miniTermOutput" style="padding:6px 8px;background:#1e1e1e;color:#d4d4d4;border-radius:6px;max-height:150px;overflow:auto;white-space:pre-wrap;font-size:11px;font-family:Consolas,monospace">output</div>
+                                </div>
+                                <pre id="output">Ready. Import environments to begin.</pre>
               </div>
             </div>
           </div>
@@ -990,9 +998,12 @@
       const diagnosticsPanel = document.getElementById("diagnosticsPanel");
       const refreshStatusesButton = document.getElementById("refreshStatusesButton");
       const editorContainer = document.getElementById("editor");
-      let monacoAmdRequire = null;
+            const miniTermInput = document.getElementById("miniTermInput");
+            const miniTermRun = document.getElementById("miniTermRun");
+            const miniTermOutput = document.getElementById("miniTermOutput");
+            let monacoAmdRequire = null;
 
-      function createEmptySessionState() {
+            function createEmptySessionState() {
         return {
           currentPath: null,
           openTabs: [],
@@ -1447,6 +1458,14 @@
         });
       }
 
+      function writePerfLog(event, payload = {}) {
+        fetch("/api/client-log", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ event, payload }),
+        }).catch(() => {});
+      }
+
       async function putJson(url, body) {
         return getJson(url, {
           method: "PUT",
@@ -1726,13 +1745,13 @@
       }
 
       function renderDiagnostics() {
-        const diagnosticsBackendLabel =
-          state.lastIntelBackend || (state.currentLspStatus?.initialized ? "pyright" : "idle");
-        if (!state.currentFilePath) {
-          diagnosticsPanel.innerHTML = '<div class="muted">Open a file to see diagnostics.</div>';
-          return;
-        }
-        if (!state.currentDiagnostics.length) {
+              const diagnosticsBackendLabel =
+                state.lastIntelBackend || (state.currentLspStatus?.initialized ? "pyright" : "idle");
+              if (!state.currentFilePath) {
+                diagnosticsPanel.style.display = "none";
+                return;
+              }
+              if (!state.currentDiagnostics.length) {
           diagnosticsPanel.innerHTML = `
             <div class="diagnostics-title">
               <strong>Diagnostics</strong>
@@ -2194,12 +2213,25 @@
         }
         state.expandedDirs.add(entryPath);
         if (!state.explorerEntries.has(entryPath) && !state.loadingDirs.has(entryPath)) {
+          const expandStartedAt = performance.now();
           state.loadingDirs.add(entryPath);
           renderExplorer();
           try {
-            await fetchDirectoryEntries(entryPath);
+            const entries = await fetchDirectoryEntries(entryPath);
+            writePerfLog("directory.expand", {
+              environmentId: state.selectedId,
+              path: entryPath,
+              entryCount: entries.length,
+              totalElapsedMs: Math.round(performance.now() - expandStartedAt),
+            });
           } catch (error) {
             state.expandedDirs.delete(entryPath);
+            writePerfLog("directory.expand.error", {
+              environmentId: state.selectedId,
+              path: entryPath,
+              totalElapsedMs: Math.round(performance.now() - expandStartedAt),
+              message: String(error),
+            });
             log("Directory expand failed", { path: entryPath, message: String(error) });
           } finally {
             state.loadingDirs.delete(entryPath);
@@ -2947,6 +2979,7 @@
         const payload = await getJson(
           `/api/environments/${encodeURIComponent(state.selectedId)}/file?path=${encodeURIComponent(path)}`,
         );
+        const fileReadElapsedMs = Math.round(performance.now() - openStartedAt);
         const model = await ensureModel(path, payload.file.content);
         state.fileMetadata.set(path, payload.file.metadata || null);
         clearConflictState();
@@ -2975,6 +3008,14 @@
             elapsed_ms: Math.round(performance.now() - openStartedAt),
           });
         }
+        writePerfLog("file.open", {
+          environmentId: state.selectedId,
+          path,
+          bytes: payload.file?.metadata?.size || payload.file?.content?.length || 0,
+          fileReadElapsedMs,
+          totalElapsedMs: Math.round(performance.now() - openStartedAt),
+          quiet: Boolean(options.quiet),
+        });
         persistSelectedEnvironmentSession();
         if (state.appStatus) {
           renderStatusPills(state.appStatus);
@@ -2982,6 +3023,7 @@
           renderActiveEnvironmentSummary();
         }
         void (async () => {
+          const lspSyncStartedAt = performance.now();
           try {
             const lspOpen = await openDocumentInLsp(path, payload.file.content, { allowRecovery: true });
             if (lspOpen.status?.workspacePath) {
@@ -2997,8 +3039,20 @@
             } else {
               renderActiveEnvironmentSummary();
             }
+            writePerfLog("file.open.lspSync", {
+              environmentId: state.selectedId,
+              path,
+              workspacePath: lspOpen.status?.workspacePath || "",
+              elapsedMs: Math.round(performance.now() - lspSyncStartedAt),
+            });
           } catch (error) {
             updateEditorMeta(path);
+            writePerfLog("file.open.lspSync.error", {
+              environmentId: state.selectedId,
+              path,
+              elapsedMs: Math.round(performance.now() - lspSyncStartedAt),
+              message: String(error),
+            });
             log("Opened file, but remote LSP sync lagged behind", {
               path,
               message: String(error),
@@ -3435,10 +3489,45 @@
       });
 
       document.getElementById("bootstrapLspButton").onclick = bootstrapLsp;
-      document.getElementById("saveButton").onclick = saveCurrentFile;
+            document.getElementById("saveButton").onclick = saveCurrentFile;
 
+            // Mini Terminal
+            const mti = document.getElementById("miniTermInput");
+            const mtr = document.getElementById("miniTermRun");
+            const mto = document.getElementById("miniTermOutput");
+            async function runMiniCmd() {
+              const cmd = mti.value.trim();
+              if (!cmd || !state.selectedId) { mto.textContent = !state.selectedId?"No env":"Enter cmd"; return; }
+              mto.textContent = "..."; mtr.disabled = true;
+              try {
+                const r = await fetch(`/api/environments/${encodeURIComponent(state.selectedId)}/exec`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({command:cmd})});
+                const j = await r.json();
+                mto.textContent = j.ok ? (j.output||"(empty)") : j.message;
+              } catch(e){ mto.textContent = String(e); }
+              mtr.disabled = false;
+            }
+            mtr.onclick = runMiniCmd;
+            mti.addEventListener("keydown",e=>{if(e.key==="Enter")runMiniCmd()});
 
-      window.addEventListener("beforeunload", () => {
+            // Responsive grid
+            const wg = document.querySelector('.workspace-grid');
+            if(wg)wg.style.gridTemplateColumns = 'minmax(180px, 22vw) minmax(0, 1fr)';
+
+            // Handle resize
+            window.addEventListener('resize',()=>{
+              if(window.innerWidth<=800){
+                wg.style.gridTemplateColumns='1fr';
+                wg.style.gridTemplateRows='auto 1fr';
+              }else if(window.innerWidth<=1000){
+                wg.style.gridTemplateColumns='minmax(150px, 18vw) minmax(0, 1fr)';
+                wg.style.gridTemplateRows='';
+              }else{
+                wg.style.gridTemplateColumns='minmax(180px, 22vw) minmax(0, 1fr)';
+                wg.style.gridTemplateRows='';
+              }
+            });
+
+            window.addEventListener("beforeunload", () => {
         persistSelectedEnvironmentSession();
       });
 

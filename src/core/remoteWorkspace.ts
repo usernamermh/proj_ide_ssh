@@ -13,7 +13,7 @@ function shellEscape(value: string): string {
   return `'${value.replace(/'/g, `'\\''`)}'`;
 }
 
-function runRemoteCommand(environment: EnvironmentRecord, command: string): Promise<string> {
+export function runRemoteCommand(environment: EnvironmentRecord, command: string): Promise<string> {
   return new Promise((resolve, reject) => {
     const conn = new Client();
     conn

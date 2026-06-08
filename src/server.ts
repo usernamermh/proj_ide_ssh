@@ -23,12 +23,14 @@ import {
 } from "./core/sessionStore";
 import { hasSecret, readSecret, storeSecret } from "./core/secretStore";
 import { parseSshConfigFile } from "./core/sshConfig";
+import { getPerfLogPath, perfLog } from "./core/perfLog";
 import { EnvironmentRecord, EnvironmentSessionState } from "./core/types";
-import { detectPythonWorkspaceRoot, extractPythonImportRoots } from "./core/remoteWorkspace";
+import { detectPythonWorkspaceRoot, extractPythonImportRoots, runRemoteCommand } from "./core/remoteWorkspace";
 
 const app = express();
 const port = Number.parseInt(process.env.PORT ?? "3060", 10);
 const defaultConfigPath = process.env.SSH_CONFIG_PATH ?? "C:\\Users\\YZS\\.ssh\\config_common.txt";
+const sftpIdleTimeoutMs = Number.parseInt(process.env.REMOTE_IDE_SFTP_IDLE_TIMEOUT_MS ?? "900000", 10);
 const LSP_HOVER_TIMEOUT_MS = 5000;
 const LSP_DEFINITION_TIMEOUT_MS = 8000;
 const LSP_COMPLETION_TIMEOUT_MS = 3500;
@@ -273,6 +275,8 @@ app.get("/api/status", (_req, res) => {
     configPath: defaultConfigPath,
     registryPath: DEFAULT_REGISTRY_PATH,
     sessionStorePath: DEFAULT_SESSION_STORE_PATH,
+    perfLogPath: getPerfLogPath(),
+    sftpIdleTimeoutMs,
     configExists: existsSync(defaultConfigPath),
   });
 });
@@ -314,6 +318,20 @@ app.get("/api/sessions", (_req, res) => {
     ok: true,
     ...loadSessionStore(),
   });
+});
+
+app.post("/api/client-log", (req, res) => {
+  const event = typeof req.body?.event === "string" ? req.body.event : "";
+  const payload =
+    req.body?.payload && typeof req.body.payload === "object" && !Array.isArray(req.body.payload)
+      ? (req.body.payload as Record<string, unknown>)
+      : {};
+  if (!event) {
+    res.status(400).json({ ok: false, message: "event is required" });
+    return;
+  }
+  perfLog(`client.${event}`, payload);
+  res.json({ ok: true });
 });
 
 app.post("/api/environments/:id/select", (req, res) => {
@@ -403,13 +421,27 @@ app.get("/api/environments/:id/files", async (req, res) => {
   }
 
   try {
+    const startedAt = Date.now();
     const entries = await listRemoteDirectory(selected, remotePath);
+    perfLog("server.directory.list", {
+      environmentId: selected.id,
+      hostAlias: selected.hostAlias,
+      remotePath,
+      entryCount: entries.length,
+      elapsedMs: Date.now() - startedAt,
+    });
     res.json({
       ok: true,
       path: remotePath,
       entries,
     });
   } catch (error) {
+    perfLog("server.directory.list.error", {
+      environmentId: selected.id,
+      hostAlias: selected.hostAlias,
+      remotePath,
+      message: error instanceof Error ? error.message : "directory listing failed",
+    });
     res.status(500).json({
       ok: false,
       message: error instanceof Error ? error.message : "directory listing failed",
@@ -431,12 +463,26 @@ app.get("/api/environments/:id/file", async (req, res) => {
   }
 
   try {
+    const startedAt = Date.now();
     const file = await readRemoteTextFile(selected, remotePath);
+    perfLog("server.file.read", {
+      environmentId: selected.id,
+      hostAlias: selected.hostAlias,
+      remotePath,
+      size: file.metadata.size,
+      elapsedMs: Date.now() - startedAt,
+    });
     res.json({
       ok: true,
       file,
     });
   } catch (error) {
+    perfLog("server.file.read.error", {
+      environmentId: selected.id,
+      hostAlias: selected.hostAlias,
+      remotePath,
+      message: error instanceof Error ? error.message : "file read failed",
+    });
     res.status(500).json({
       ok: false,
       message: error instanceof Error ? error.message : "file read failed",
@@ -690,9 +736,18 @@ app.post("/api/environments/:id/lsp/open", async (req, res) => {
   }
 
   try {
+    const startedAt = Date.now();
     const envForFile = await resolveProjectEnvironment(selected, remotePath, content);
     const session = lspSessions.getSession(envForFile);
     await session.openDocument(remotePath, content, languageId);
+    perfLog("server.lsp.open", {
+      environmentId: envForFile.id,
+      hostAlias: selected.hostAlias,
+      remotePath,
+      languageId,
+      contentLength: content.length,
+      elapsedMs: Date.now() - startedAt,
+    });
     res.json({
       ok: true,
       diagnostics: session.getDiagnostics(remotePath),
@@ -704,6 +759,13 @@ app.post("/api/environments/:id/lsp/open", async (req, res) => {
       });
     }
   } catch (error) {
+    perfLog("server.lsp.open.error", {
+      environmentId: selected.id,
+      hostAlias: selected.hostAlias,
+      remotePath,
+      languageId,
+      message: error instanceof Error ? error.message : "failed to open document in LSP",
+    });
     res.status(500).json({
       ok: false,
       message: error instanceof Error ? error.message : "failed to open document in LSP",
@@ -960,8 +1022,35 @@ app.post("/api/environments/:id/lsp/completion", async (req, res) => {
       });
     }
   }
-});
+  });
 
-app.listen(port, () => {
-  console.log(`Remote IDE prototype listening on http://localhost:${port}`);
-});
+  app.post("/api/environments/:id/exec", async (req, res) => {
+    const selected = resolveEnvironmentRecord(loadEnvironmentRegistry().find((item) => item.id === req.params.id));
+    if (!selected) {
+      res.status(404).json({ ok: false, message: "environment not found" });
+      return;
+    }
+
+    const command = typeof req.body?.command === "string" ? req.body.command : "";
+    if (!command) {
+      res.status(400).json({ ok: false, message: "command is required" });
+      return;
+    }
+
+    try {
+      const output = await runRemoteCommand(selected, command);
+      res.json({
+        ok: true,
+        output,
+      });
+    } catch (error) {
+      res.status(500).json({
+        ok: false,
+        message: error instanceof Error ? error.message : "command execution failed",
+      });
+    }
+  });
+
+  app.listen(port, () => {
+    console.log(`Remote IDE prototype listening on http://localhost:${port}`);
+  });
