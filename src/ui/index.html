@@ -133,8 +133,8 @@
       }
 
       .editor-card .card-inner {
-        display: grid;
-        grid-template-rows: auto auto minmax(0, 1fr);
+        display: flex;
+        flex-direction: column;
       }
 
       .workspace-card,
@@ -244,6 +244,8 @@
         flex-wrap: wrap;
         gap: 10px;
         width: 100%;
+        height: 100%;
+        flex: 1 1 auto;
       }
 
       .env-info-row .env-name {
@@ -354,6 +356,7 @@
         background: rgba(255, 255, 255, 0.72);
         color: var(--text);
         padding: 10px 12px;
+        margin-bottom: 8px; 
         font: inherit;
       }
 
@@ -593,12 +596,21 @@
       }
 
       .editor-panel {
-        display: grid;
-        grid-template-rows: auto auto auto minmax(0, 1fr) auto;
+        display: flex;
+        flex-direction: column;
         gap: 12px;
         min-height: 0;
-        flex: 1;
+        flex: 1 1 auto;
+        height: 100%;
+        overflow: hidden;
+      }
+
+      .editor-stage {
         position: relative;
+        min-height: 0;
+        flex: 1 1 auto;
+        display: flex;
+        flex-direction: column;
       }
 
       .loading-note {
@@ -611,6 +623,8 @@
         gap: 8px;
         overflow: auto;
         padding-bottom: 4px;
+        position: relative;
+        z-index: 2;
       }
 
       .tab-chip {
@@ -665,19 +679,27 @@
 
       .current-file {
         display: grid;
+        grid-template-columns: 1fr auto;
         gap: 4px;
+        align-items: center;
       }
 
       .current-file strong {
         font-size: 15px;
       }
 
+      .editor-meta {
+        display: none;
+      }
+
       #editor {
         width: 100%;
-        min-height: 510px;
         border: 1px solid var(--line);
         border-radius: 18px;
         overflow: hidden;
+        position: relative;
+        height: 100%;
+        z-index: 1;
       }
 
       .diagnostics-panel {
@@ -824,12 +846,12 @@
       .terminal-panel {
         display: none;
         position: absolute;
-        left: 0;
-        right: 0;
-        bottom: 0;
+        left: 12px;
+        right: 30px;
+        bottom: 12px;
         z-index: 8;
         grid-template-rows: auto auto minmax(0, 1fr) auto;
-        gap: 8px;
+        gap: 12px;
         min-height: 180px;
         max-height: 185px;
         padding: 10px;
@@ -866,6 +888,7 @@
         background: rgba(255, 255, 255, 0.72);
         cursor: pointer;
         font-size: 12px;
+        color: var(--text);
       }
 
       .terminal-tab.active {
@@ -888,6 +911,7 @@
 
       .terminal-form {
         display: flex;
+        align-items: center; 
         gap: 8px;
       }
 
@@ -988,20 +1012,24 @@
 
           <div class="card editor-card">
             <div class="card-inner">
-              <div class="toolbar">
-                <h2>Editor</h2>
-                <div class="toolbar-actions">
-                  <button id="toggleTerminalsButton" class="secondary">Terminals</button>
-                  <button id="bootstrapLspButton" class="secondary">Start LSP</button>
-                  <button id="saveButton">Save</button>
-                </div>
-              </div>
               <div class="editor-panel">
                 <div class="current-file">
-                  <strong id="currentFileLabel">No file open</strong>
-                  <div id="editorMeta" class="mini">Pick a file from the remote explorer.</div>
+                  <div style="display:grid;gap:4px;min-width:0;">
+                    <strong id="currentFileLabel">No file open</strong>
+                    <div id="editorMeta" class="mini editor-meta"></div>
+                  </div>
+                  <div class="toolbar-actions">
+                    <button id="toggleTerminalsButton" class="secondary">Terminals</button>
+                    <button id="bootstrapLspButton" class="secondary">Start LSP</button>
+                    <button id="saveButton">Save</button>
+                  </div>
                 </div>
                 <div id="tabsBar" class="tabs-bar"></div>
+                <div id="conflictPanel" class="conflict-panel"></div>
+                <div class="editor-stage">
+                  <div id="editor"></div>
+                </div>
+
                 <div id="terminalPanel" class="terminal-panel">
                   <div class="terminal-bar">
                     <div id="terminalTabs" class="terminal-tabs"></div>
@@ -1010,11 +1038,10 @@
                   <pre id="terminalOutput" class="terminal-output">(no terminal output)</pre>
                   <div class="terminal-form">
                     <input id="terminalInput" class="terminal-input" type="text" placeholder="Enter a remote shell command" />
-                    <button id="terminalRunButton">Run</button>
+                    <button id="terminalRunButton" style="font-size:10px;">Run</button>
                   </div>
                 </div>
-                <div id="conflictPanel" class="conflict-panel"></div>
-                <div id="editor"></div>
+                  
                 <div id="diagnosticsPanel" class="diagnostics-panel" style="display:none"></div>
                 <pre id="output">Ready. Import environments to begin.</pre>
               </div>
@@ -2544,12 +2571,16 @@
       }
 
       function updateEditorMeta(path) {
+        if (!editorMeta) {
+          return;
+        }
         const modelState = state.models.get(path);
-        const workspaceRoot = state.workspaceRoots.get(path);
         if (!modelState) {
           editorMeta.textContent = "Pick a file from the remote explorer.";
           return;
         }
+        const workspaceRoot = state.workspaceRoots.get(path);
+
         const parts = [`${guessLanguage(path)}`, `${modelState.model.getValue().length} chars`];
         if (workspaceRoot) {
           parts.push(`${workspaceRoot}`);
@@ -2565,6 +2596,16 @@
         snapshotCurrentCursorPosition();
         if (viewState) {
           state.viewStates.set(state.currentFilePath, viewState);
+        }
+      }
+
+      function syncTabState() {
+        const modelPath = state.editor?.getModel?.()?.uri?.path || null;
+        if (!state.currentFilePath && modelPath) {
+          state.currentFilePath = modelPath;
+        }
+        if (state.currentFilePath && !state.openTabs.includes(state.currentFilePath)) {
+          state.openTabs.push(state.currentFilePath);
         }
       }
 
@@ -2609,7 +2650,6 @@
           state.editor.setModel(null);
         }
         currentFileLabel.textContent = "No file open";
-        editorMeta.textContent = "Pick a file from the remote explorer.";
         renderTabs();
         renderDiagnostics();
         if (state.appStatus) {
@@ -2618,13 +2658,20 @@
       }
 
       function renderTabs() {
+        syncTabState();
         tabsBar.innerHTML = "";
-        if (!state.openTabs.length) {
+        const visibleTabs = state.currentFilePath
+          ? [...new Set([...state.openTabs, state.currentFilePath])]
+          : [...state.openTabs];
+        if (!visibleTabs.length) {
           tabsBar.innerHTML = '<div class="muted">No open files yet.</div>';
           return;
         }
+        if (state.currentFilePath) {
+          currentFileLabel.textContent = state.currentFilePath;
+        }
 
-        for (const path of state.openTabs) {
+        for (const path of visibleTabs) {
           const chip = document.createElement("div");
           chip.className = `tab-chip ${state.currentFilePath === path ? "active" : ""}`;
 
@@ -2709,7 +2756,6 @@
           } else if (state.editor) {
             state.editor.setModel(null);
             currentFileLabel.textContent = "No file open";
-            editorMeta.textContent = "Pick a file from the remote explorer.";
             state.currentDiagnostics = [];
             renderDiagnostics();
           }
