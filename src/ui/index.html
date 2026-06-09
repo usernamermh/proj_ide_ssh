@@ -18,6 +18,8 @@
         --code: #161616;
         --workspace-height: 94vh;
         --explorer-width: 264px;
+        --terminal-bottom: 12px;
+        --terminal-height: 216px;
       }
 
       * {
@@ -878,10 +880,10 @@
       .conflict-line {
         display: grid;
         grid-template-columns: 42px minmax(0, 1fr);
-        gap: 10px;
+        gap: 2px;
         align-items: start;
         border-radius: 10px;
-        padding: 3px 6px;
+        padding: 1px 1px;
       }
 
       .conflict-line.changed {
@@ -899,51 +901,86 @@
         word-break: break-word;
       }
 
-      .terminal-panel {
+      .terminal-panel,
+      .terminal-controls {
         display: none;
+        z-index: 8;
+      }
+
+      .terminal-panel {
         position: absolute;
         left: 12px;
         right: 30px;
-        bottom: 12px;
-        z-index: 8;
-        grid-template-rows: auto minmax(0, 1fr) auto;
-        gap: 10px;
-        min-height: 196px;
-        max-height: 196px;
+        bottom: var(--terminal-bottom);
+        grid-template-rows: minmax(0, 1fr) auto;
+        gap: 8px;
+        height: var(--terminal-height);
+        min-height: var(--terminal-height);
+        max-height: var(--terminal-height);
         padding: 10px;
         border: 1px solid var(--line);
         border-radius: 16px;
         background: rgba(255, 252, 247, 0.96);
         box-shadow: 0 20px 36px rgba(24, 20, 14, 0.18);
+        overflow: hidden;
+      }
+
+      .terminal-controls {
+        position: fixed;
+        right: 4px;
+        bottom: var(--terminal-bottom);
+        width: 55px;
+        height: var(--terminal-height);
+        min-height: var(--terminal-height);
+        max-height: var(--terminal-height);
+        display: none;
+        grid-template-rows: auto minmax(0, 1fr);
+        gap: 6px;
+        padding-right: 0;
+        z-index: 12;
       }
 
       .terminal-panel.visible {
         display: grid;
       }
 
-      .terminal-bar {
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        gap: 8px;
+      .terminal-controls.visible {
+        display: grid;
+      }
+
+      .terminal-controls button {
+        width: 100%;
+        padding: 1px 1px;
+        font-size: 13px;
+      }
+
+      .terminal-tab-panel {
+        min-height: 0;
+        border: 0;
+        border-radius: 0;
+        background: transparent;
+        padding: 0;
+        overflow: auto;
       }
 
       .terminal-tabs {
-        display: flex;
-        gap: 8px;
+        display: grid;
+        gap: 6px;
         overflow: auto;
+        min-width: 0;
       }
 
       .terminal-tab {
         display: inline-flex;
         align-items: center;
         gap: 8px;
-        padding: 6px 10px;
+        justify-content: center;
+        padding: 5px 4px;
         border: 1px solid var(--line);
-        border-radius: 999px;
-        background: rgba(255, 255, 255, 0.72);
+        border-radius: 9px;
+        background: rgba(255, 252, 247, 0.96);
         cursor: pointer;
-        font-size: 12px;
+        font-size: 11px;
         color: var(--text);
       }
 
@@ -959,7 +996,9 @@
         border-radius: 12px;
         background: #1b1d21;
         color: #d6deeb;
-        min-height: 96px;
+        min-height: 0;
+        height: 100%;
+        max-height: 100%;
         font: 12px/1.45 Consolas, "Cascadia Mono", monospace;
         white-space: pre-wrap;
       }
@@ -1105,10 +1144,6 @@
                 </div>
 
                 <div id="terminalPanel" class="terminal-panel">
-                  <div class="terminal-bar">
-                    <div id="terminalTabs" class="terminal-tabs"></div>
-                    <button id="newTerminalButton" class="secondary">New Terminal</button>
-                  </div>
                   <div id="terminalCwd" class="terminal-cwd">No terminal selected.</div>
                   <pre id="terminalOutput" class="terminal-output">(no terminal output)</pre>
                   <div class="terminal-form">
@@ -1116,7 +1151,6 @@
                     <button id="terminalRunButton" style="font-size:10px;">Run</button>
                   </div>
                 </div>
-                  
                 <div id="diagnosticsPanel" class="diagnostics-panel" style="display:none"></div>
                 <pre id="output">Ready. Import environments to begin.</pre>
               </div>
@@ -1125,6 +1159,12 @@
         </div>
       </section>
     </main>
+    <div id="terminalControls" class="terminal-controls">
+      <button id="newTerminalButton" class="secondary">New</button>
+      <div class="terminal-tab-panel">
+        <div id="terminalTabs" class="terminal-tabs"></div>
+      </div>
+    </div>
 
     <script>
       const state = {
@@ -1191,6 +1231,7 @@
       const refreshStatusesButton = document.getElementById("refreshStatusesButton");
       const editorContainer = document.getElementById("editor");
       const terminalPanel = document.getElementById("terminalPanel");
+      const terminalControls = document.getElementById("terminalControls");
       const terminalTabs = document.getElementById("terminalTabs");
       const terminalCwd = document.getElementById("terminalCwd");
       const terminalOutput = document.getElementById("terminalOutput");
@@ -1415,6 +1456,7 @@
       function renderTerminalPanel() {
         const visible = state.terminalsVisible && !!state.selectedId;
         terminalPanel.classList.toggle("visible", visible);
+        terminalControls?.classList.toggle("visible", visible);
         toggleTerminalsButton.textContent = visible ? "Hide Terminals" : "Terminals";
         if (!visible) {
           return;

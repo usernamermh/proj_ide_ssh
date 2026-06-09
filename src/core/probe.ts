@@ -2,6 +2,13 @@ import { Socket } from "node:net";
 import { Client, ClientChannel } from "ssh2";
 import { EnvironmentProbeResult, EnvironmentRecord, SshProbeResult, TcpProbeResult } from "./types";
 
+const PROBE_CACHE_TTL_MS = Number.parseInt(process.env.REMOTE_IDE_PROBE_CACHE_TTL_MS ?? "10000", 10);
+const probeCache = new Map<string, { expiresAt: number; value: Promise<EnvironmentProbeResult> }>();
+
+function probeCacheKey(environment: EnvironmentRecord): string {
+  return `${environment.user}@${environment.hostName}:${environment.port}`;
+}
+
 export function tcpProbe(host: string, port: number, timeoutMs = 5000): Promise<TcpProbeResult> {
   return new Promise((resolve) => {
     const socket = new Socket();
@@ -84,20 +91,38 @@ export function sshProbe(
 export async function probeEnvironment(
   environment: EnvironmentRecord,
 ): Promise<EnvironmentProbeResult> {
-  const tcp = await tcpProbe(environment.hostName, environment.port);
-  const result: EnvironmentProbeResult = {
-    hostAlias: environment.hostAlias,
-    hostName: environment.hostName,
-    port: environment.port,
-    user: environment.user,
-    startDir: environment.defaultWorkspacePath,
-    proxyJump: environment.proxyJump,
-    tcp,
-  };
-
-  if (tcp.ok) {
-    result.ssh = await sshProbe(environment);
+  const cacheKey = probeCacheKey(environment);
+  const now = Date.now();
+  const cached = probeCache.get(cacheKey);
+  if (cached && cached.expiresAt > now) {
+    return cached.value;
   }
+  const pending = (async () => {
+    const tcp = await tcpProbe(environment.hostName, environment.port);
+    const result: EnvironmentProbeResult = {
+      hostAlias: environment.hostAlias,
+      hostName: environment.hostName,
+      port: environment.port,
+      user: environment.user,
+      startDir: environment.defaultWorkspacePath,
+      proxyJump: environment.proxyJump,
+      tcp,
+    };
 
-  return result;
+    if (tcp.ok) {
+      result.ssh = await sshProbe(environment);
+    }
+
+    return result;
+  })();
+  probeCache.set(cacheKey, {
+    expiresAt: now + PROBE_CACHE_TTL_MS,
+    value: pending,
+  });
+  try {
+    return await pending;
+  } catch (error) {
+    probeCache.delete(cacheKey);
+    throw error;
+  }
 }

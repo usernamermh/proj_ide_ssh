@@ -29,80 +29,8 @@ interface JsonLineResponse {
   result?: PythonIntelResponse;
 }
 
-interface CachedClientEntry {
-  client: Client;
-  ready: Promise<Client>;
-}
-
 function shellEscape(value: string): string {
   return `'${value.replace(/'/g, `'\\''`)}'`;
-}
-
-function getClientCacheKey(environment: EnvironmentRecord): string {
-  return `${environment.user}@${environment.hostName}:${environment.port}`;
-}
-
-const clientCache = new Map<string, CachedClientEntry>();
-
-function clearCachedClient(cacheKey: string): void {
-  const existing = clientCache.get(cacheKey);
-  if (!existing) {
-    return;
-  }
-  try {
-    existing.client.end();
-  } catch (_error) {
-    // ignore
-  }
-  clientCache.delete(cacheKey);
-}
-
-function getOrCreateClient(environment: EnvironmentRecord): Promise<Client> {
-  const cacheKey = getClientCacheKey(environment);
-  const existing = clientCache.get(cacheKey);
-  if (existing) {
-    return existing.ready;
-  }
-
-  const client = new Client();
-  const ready = new Promise<Client>((resolve, reject) => {
-    let settled = false;
-    const fail = (error: Error) => {
-      if (settled) {
-        return;
-      }
-      settled = true;
-      clientCache.delete(cacheKey);
-      reject(error);
-    };
-
-    client
-      .on("ready", () => {
-        if (settled) {
-          return;
-        }
-        settled = true;
-        resolve(client);
-      })
-      .on("error", (error: Error) => {
-        fail(error);
-      })
-      .on("close", () => {
-        clientCache.delete(cacheKey);
-      })
-      .connect({
-        host: environment.hostName,
-        port: environment.port,
-        username: environment.user,
-        password: environment.importedPassword || undefined,
-        readyTimeout: 8000,
-        tryKeyboard: Boolean(environment.importedPassword),
-        keepaliveInterval: 1000,
-      });
-  });
-
-  clientCache.set(cacheKey, { client, ready });
-  return ready;
 }
 
 function buildDaemonSource(): string {
@@ -205,162 +133,107 @@ for raw in sys.stdin:
 `.trim();
 }
 
-class RemotePythonIntelSession {
-  private readonly environment: EnvironmentRecord;
-  private stream: ClientChannel | null = null;
-  private startupPromise: Promise<void> | null = null;
-  private nextId = 1;
-  private buffer = "";
-  private readonly pending = new Map<
-    number,
-    {
-      resolve: (value: PythonIntelResponse) => void;
-      reject: (reason?: unknown) => void;
-    }
-  >();
+async function runPythonIntelRequest(
+  environment: EnvironmentRecord,
+  payload: PythonIntelPayload,
+): Promise<PythonIntelResponse> {
+  const bootstrap = buildDaemonSource();
+  const encoded = Buffer.from(bootstrap, "utf8").toString("base64");
+  const command = `python3 -u -c ${shellEscape(
+    `import base64; exec(base64.b64decode("${encoded}").decode("utf-8"))`,
+  )}`;
 
-  constructor(environment: EnvironmentRecord) {
-    this.environment = environment;
-  }
+  return new Promise((resolve, reject) => {
+    const conn = new Client();
+    let settled = false;
+    let buffer = "";
+    let stream: ClientChannel | null = null;
 
-  async ensureStarted(): Promise<void> {
-    if (this.stream) {
-      return;
-    }
-    if (this.startupPromise) {
-      return this.startupPromise;
-    }
-
-    const bootstrap = buildDaemonSource();
-    const encoded = Buffer.from(bootstrap, "utf8").toString("base64");
-    const command = `python3 -u -c ${shellEscape(
-      `import base64; exec(base64.b64decode("${encoded}").decode("utf-8"))`,
-    )}`;
-
-    this.startupPromise = (async () => {
-      const client = await getOrCreateClient(this.environment);
-      const stream = await new Promise<ClientChannel>((resolve, reject) => {
-        client.exec(command, (error, channel) => {
-          if (error || !channel) {
-            reject(error ?? new Error("failed to start remote python intel daemon"));
-            return;
-          }
-          resolve(channel);
-        });
-      });
-
-      this.stream = stream;
-      this.buffer = "";
-
-      stream.on("data", (chunk: Buffer) => {
-        this.buffer += chunk.toString("utf8");
-        this.drainBuffer();
-      });
-      stream.stderr.on("data", (chunk: Buffer) => {
-        const message = chunk.toString("utf8").trim();
-        if (!message) {
-          return;
-        }
-        this.rejectAll(new Error(message));
-        this.dispose();
-      });
-      stream.on("close", () => {
-        this.rejectAll(new Error("remote python intel stream closed"));
-        this.dispose();
-      });
-      stream.on("error", (error: Error) => {
-        this.rejectAll(error);
-        this.dispose();
-      });
-    })();
-
-    try {
-      await this.startupPromise;
-    } finally {
-      this.startupPromise = null;
-    }
-  }
-
-  async request(payload: PythonIntelPayload): Promise<PythonIntelResponse> {
-    await this.ensureStarted();
-    const stream = this.stream;
-    if (!stream) {
-      throw new Error("remote python intel stream is not available");
-    }
-
-    const id = this.nextId++;
-    const envelope = JSON.stringify({ id, payload }) + "\n";
-    const responsePromise = new Promise<PythonIntelResponse>((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
-    });
-    stream.write(envelope);
-    return responsePromise;
-  }
-
-  warm(): Promise<void> {
-    return this.request({
-      mode: "hover",
-      workspacePath: this.environment.defaultWorkspacePath || "/",
-      path: this.environment.defaultWorkspacePath || "/",
-      content: "x = 1\nx\n",
-      line: 1,
-      character: 0,
-    }).then(() => undefined);
-  }
-
-  dispose(): void {
-    try {
-      this.stream?.close();
-    } catch (_error) {
-      // ignore
-    }
-    this.stream = null;
-    this.buffer = "";
-  }
-
-  private drainBuffer(): void {
-    while (true) {
-      const newlineIndex = this.buffer.indexOf("\n");
-      if (newlineIndex === -1) {
+    const finish = (error?: Error, result?: PythonIntelResponse) => {
+      if (settled) {
         return;
       }
-      const line = this.buffer.slice(0, newlineIndex).trim();
-      this.buffer = this.buffer.slice(newlineIndex + 1);
-      if (!line) {
-        continue;
+      settled = true;
+      try {
+        stream?.close();
+      } catch {
+        // ignore
       }
-      const payload = JSON.parse(line) as JsonLineResponse;
-      const pending = this.pending.get(payload.id);
-      if (!pending) {
-        continue;
+      try {
+        conn.end();
+      } catch {
+        // ignore
       }
-      this.pending.delete(payload.id);
-      if (!payload.ok) {
-        pending.reject(new Error(payload.error || "remote python intel request failed"));
-        continue;
+      if (error) {
+        reject(error);
+        return;
       }
-      pending.resolve(payload.result || {});
-    }
-  }
+      resolve(result || {});
+    };
 
-  private rejectAll(error: Error): void {
-    for (const pending of this.pending.values()) {
-      pending.reject(error);
-    }
-    this.pending.clear();
-  }
-}
+    const handleBuffer = () => {
+      while (true) {
+        const newlineIndex = buffer.indexOf("\n");
+        if (newlineIndex === -1) {
+          return;
+        }
+        const line = buffer.slice(0, newlineIndex).trim();
+        buffer = buffer.slice(newlineIndex + 1);
+        if (!line) {
+          continue;
+        }
+        const response = JSON.parse(line) as JsonLineResponse;
+        if (!response.ok) {
+          finish(new Error(response.error || "remote python intel request failed"));
+          return;
+        }
+        finish(undefined, response.result || {});
+        return;
+      }
+    };
 
-const sessionCache = new Map<string, RemotePythonIntelSession>();
-
-function getOrCreateSession(environment: EnvironmentRecord): RemotePythonIntelSession {
-  const cacheKey = getClientCacheKey(environment);
-  let session = sessionCache.get(cacheKey);
-  if (!session) {
-    session = new RemotePythonIntelSession(environment);
-    sessionCache.set(cacheKey, session);
-  }
-  return session;
+    conn
+      .on("ready", () => {
+        conn.exec(command, (error, channel) => {
+          if (error || !channel) {
+            finish(error ?? new Error("failed to start remote python intel command"));
+            return;
+          }
+          stream = channel;
+          channel.on("data", (chunk: Buffer) => {
+            buffer += chunk.toString("utf8");
+            handleBuffer();
+          });
+          channel.stderr.on("data", (chunk: Buffer) => {
+            const message = chunk.toString("utf8").trim();
+            if (message) {
+              finish(new Error(message));
+            }
+          });
+          channel.on("close", () => {
+            if (!settled) {
+              finish(new Error("remote python intel stream closed before responding"));
+            }
+          });
+          channel.on("error", (streamError: Error) => {
+            finish(streamError);
+          });
+          channel.write(`${JSON.stringify({ id: 1, payload })}\n`);
+        });
+      })
+      .on("error", (error: Error) => {
+        finish(error);
+      })
+      .connect({
+        host: environment.hostName,
+        port: environment.port,
+        username: environment.user,
+        password: environment.importedPassword || undefined,
+        readyTimeout: 8000,
+        tryKeyboard: Boolean(environment.importedPassword),
+        keepaliveInterval: 1000,
+      });
+  });
 }
 
 function buildPayload(
@@ -386,7 +259,8 @@ export async function pythonHover(
   content: string,
   position: LspPosition,
 ): Promise<LspHoverResult | null> {
-  const payload = await getOrCreateSession(environment).request(
+  const payload = await runPythonIntelRequest(
+    environment,
     buildPayload(environment, remotePath, content, position, "hover"),
   );
   return payload.hover ?? null;
@@ -398,7 +272,8 @@ export async function pythonDefinition(
   content: string,
   position: LspPosition,
 ): Promise<LspLocation[]> {
-  const payload = await getOrCreateSession(environment).request(
+  const payload = await runPythonIntelRequest(
+    environment,
     buildPayload(environment, remotePath, content, position, "definition"),
   );
   return payload.definitions ?? [];
@@ -410,14 +285,15 @@ export async function pythonCompletion(
   content: string,
   position: LspPosition,
 ): Promise<LspCompletionItem[]> {
-  const payload = await getOrCreateSession(environment).request(
+  const payload = await runPythonIntelRequest(
+    environment,
     buildPayload(environment, remotePath, content, position, "completion"),
   );
   return payload.completions ?? [];
 }
 
 export async function warmPythonIntel(environment: EnvironmentRecord): Promise<void> {
-  await getOrCreateSession(environment).warm();
+  void environment;
 }
 
 function pathDir(path: string): string {

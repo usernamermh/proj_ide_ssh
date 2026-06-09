@@ -1,4 +1,5 @@
 import { Client, ClientChannel } from "ssh2";
+import { perfLog } from "./perfLog";
 import {
   EnvironmentRecord,
   LspCompletionItem,
@@ -65,6 +66,8 @@ function shellEscape(value: string): string {
   return `'${value.replace(/'/g, `'\\''`)}'`;
 }
 
+const LSP_IDLE_TIMEOUT_MS = Number.parseInt(process.env.REMOTE_IDE_LSP_IDLE_TIMEOUT_MS ?? "300000", 10);
+
 export class RemoteLspSession {
   private readonly environment: EnvironmentRecord;
   private client: Client | null = null;
@@ -82,6 +85,7 @@ export class RemoteLspSession {
   >();
   private readonly diagnostics = new Map<string, LspDiagnostic[]>();
   private readonly documents = new Map<string, TextDocumentState>();
+  private idleTimer: NodeJS.Timeout | null = null;
   private readonly status = {
     connected: false,
     initialized: false,
@@ -106,16 +110,7 @@ export class RemoteLspSession {
   }
 
   simulateTransportDrop(reason = "remote LSP transport dropped"): void {
-    try {
-      this.stream?.close();
-    } catch (_error) {
-      // ignore
-    }
-    try {
-      this.client?.end();
-    } catch (_error) {
-      // ignore
-    }
+    this.closeTransport(reason);
     this.resetRuntimeState(reason);
   }
 
@@ -124,21 +119,18 @@ export class RemoteLspSession {
       pending.reject(new Error(reason));
     }
     this.pending.clear();
-    try {
-      this.stream?.close();
-    } catch (_error) {
-      // ignore
-    }
-    try {
-      this.client?.end();
-    } catch (_error) {
-      // ignore
-    }
+    this.closeTransport(reason);
     this.resetRuntimeState(reason);
   }
 
   async ensureStarted(): Promise<void> {
+    this.cancelIdleDisposal();
     if (this.isInitialized && this.stream) {
+      perfLog("lsp.ensureStarted.reuse", {
+        environmentId: this.environment.id,
+        hostAlias: this.environment.hostAlias,
+        workspacePath: this.status.workspacePath || this.environment.defaultWorkspacePath || "",
+      });
       return;
     }
     if (this.startupPromise) {
@@ -152,6 +144,7 @@ export class RemoteLspSession {
 
     this.startupPromise = new Promise<void>((resolve, reject) => {
       const client = new Client();
+      const startedAt = Date.now();
       let settled = false;
 
       const finish = (error?: Error) => {
@@ -170,6 +163,14 @@ export class RemoteLspSession {
           const command = `cd ${shellEscape(workspacePath)} && pyright-langserver --stdio`;
           client.exec(command, (error, stream) => {
             if (error || !stream) {
+              perfLog("lsp.start.error", {
+                environmentId: this.environment.id,
+                hostAlias: this.environment.hostAlias,
+                workspacePath,
+                elapsedMs: Date.now() - startedAt,
+                stage: "exec",
+                message: error?.message ?? "failed to start remote LSP process",
+              });
               finish(error ?? new Error("failed to start remote LSP process"));
               return;
             }
@@ -180,14 +181,33 @@ export class RemoteLspSession {
             this.status.serverCommand = command;
             this.status.workspacePath = workspacePath;
             this.attachStreamHandlers(stream);
+            perfLog("lsp.start", {
+              environmentId: this.environment.id,
+              hostAlias: this.environment.hostAlias,
+              workspacePath,
+              elapsedMs: Date.now() - startedAt,
+            });
             finish();
           });
         })
         .on("error", (error: Error) => {
           this.status.lastError = error.message;
+          perfLog("lsp.start.error", {
+            environmentId: this.environment.id,
+            hostAlias: this.environment.hostAlias,
+            workspacePath,
+            elapsedMs: Date.now() - startedAt,
+            stage: "connect",
+            message: error.message,
+          });
           finish(error);
         })
         .on("close", () => {
+          perfLog("lsp.client.closed", {
+            environmentId: this.environment.id,
+            hostAlias: this.environment.hostAlias,
+            workspacePath,
+          });
           this.resetRuntimeState("remote LSP client closed");
         })
         .connect({
@@ -399,6 +419,11 @@ export class RemoteLspSession {
         pending.reject(new Error("remote LSP stream closed"));
       }
       this.pending.clear();
+      perfLog("lsp.stream.closed", {
+        environmentId: this.environment.id,
+        hostAlias: this.environment.hostAlias,
+        workspacePath: this.status.workspacePath,
+      });
       this.resetRuntimeState("remote LSP stream closed");
     });
   }
@@ -420,6 +445,7 @@ export class RemoteLspSession {
   }
 
   private resetRuntimeState(message?: string): void {
+    this.cancelIdleDisposal();
     this.status.connected = false;
     this.status.initialized = false;
     this.isInitialized = false;
@@ -442,14 +468,19 @@ export class RemoteLspSession {
 
   private async performWithRestart<T>(action: () => Promise<T>): Promise<T> {
     try {
-      return await action();
+      const result = await action();
+      this.scheduleIdleDisposal();
+      return result;
     } catch (error) {
       if (!this.isRecoverableRequestError(error)) {
         throw error;
       }
+      this.closeTransport(error instanceof Error ? error.message : "remote LSP operation failed");
       this.resetRuntimeState(error instanceof Error ? error.message : "remote LSP operation failed");
       await this.ensureStarted();
-      return action();
+      const result = await action();
+      this.scheduleIdleDisposal();
+      return result;
     }
   }
 
@@ -538,7 +569,11 @@ export class RemoteLspSession {
       this.pending.set(id, { resolve, reject });
     });
     stream.write(formatJsonRpcMessage(payload));
-    return promise;
+    return promise.finally(() => {
+      if (this.pending.size === 0) {
+        this.scheduleIdleDisposal();
+      }
+    });
   }
 
   private async requestWithRestart(method: string, params?: unknown): Promise<unknown> {
@@ -548,6 +583,7 @@ export class RemoteLspSession {
       if (!this.isRecoverableRequestError(error)) {
         throw error;
       }
+      this.closeTransport(error instanceof Error ? error.message : "remote LSP request failed");
       this.resetRuntimeState(error instanceof Error ? error.message : "remote LSP request failed");
       await this.ensureStarted();
       return this.request(method, params);
@@ -633,6 +669,43 @@ export class RemoteLspSession {
       writableEnded?: boolean;
     }) | null;
     return Boolean(stream && stream.writable !== false && !stream.destroyed && !stream.writableEnded);
+  }
+
+  private scheduleIdleDisposal(): void {
+    if (!this.isInitialized || this.pending.size > 0) {
+      return;
+    }
+    this.cancelIdleDisposal();
+    this.idleTimer = setTimeout(() => {
+      this.dispose("remote LSP session idle timeout");
+    }, LSP_IDLE_TIMEOUT_MS);
+  }
+
+  private cancelIdleDisposal(): void {
+    if (this.idleTimer) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = null;
+    }
+  }
+
+  private closeTransport(reason: string): void {
+    this.cancelIdleDisposal();
+    try {
+      this.stream?.close();
+    } catch (_error) {
+      // ignore
+    }
+    try {
+      this.client?.end();
+    } catch (_error) {
+      // ignore
+    }
+    perfLog("lsp.transport.close", {
+      environmentId: this.environment.id,
+      hostAlias: this.environment.hostAlias,
+      workspacePath: this.status.workspacePath,
+      reason,
+    });
   }
 }
 
