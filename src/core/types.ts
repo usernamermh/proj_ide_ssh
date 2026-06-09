@@ -1,4 +1,4 @@
-export type AuthMode = "auto" | "password" | "ssh-key" | "agent";
+﻿export type AuthMode = "auto" | "password" | "ssh-key" | "agent";
 
 export interface ImportedSshProfile {
   sourceConfigPath: string;
@@ -121,3 +121,92 @@ export interface LspHoverResult {
   contents: string;
   range?: LspRange;
 }
+
+// API Response types
+export interface ApiResponse<T = unknown> {
+  ok: boolean;
+  message?: string;
+  data?: T;
+}
+
+export interface EnvironmentListResponse {
+  environments: EnvironmentRecord[];
+}
+
+export interface EnvironmentSessionResponse {
+  session: EnvironmentSessionState | null;
+}
+
+export interface EnvironmentProbeResponse {
+  environmentId: string;
+  probe: EnvironmentProbeResult;
+}
+
+export interface FileListResponse {
+  entries: Array<{
+    name: string;
+    path: string;
+    isDirectory: boolean;
+    size: number;
+  }>;
+}
+
+export interface FileContentResponse {
+  path: string;
+  content: string;
+  metadata: RemoteFileMetadata;
+}
+
+export interface FileWriteResponse {
+  path: string;
+  bytesWritten: number;
+  modifiedTimeMs?: number;
+}
+
+export interface LspStatusResponse {
+  connected: boolean;
+  initialized: boolean;
+  serverCommand: string;
+  workspacePath: string;
+  lastError: string;
+  openDocuments: string[];
+}
+
+export interface TerminalExecResponse {
+  output: string;
+  cwd: string;
+  exitCode: number;
+  mutates: boolean;
+  refreshDirectories: string[];
+}
+
+export interface ExecResponse {
+  output: string;
+}
+
+// Error types
+export class ApiError extends Error {
+  constructor(
+    message: string,
+    public statusCode: number = 500,
+    public code?: string,
+  ) {
+    super(message);
+    this.name = "ApiError";
+  }
+}
+
+export function isApiError(error: unknown): error is ApiError {
+  return error instanceof ApiError;
+}
+
+// Cache configuration
+export interface CacheConfig {
+  ttlMs: number;
+  maxSize: number;
+}
+
+export const DEFAULT_CACHE_CONFIG: CacheConfig = {
+  ttlMs: 5000,
+  maxSize: 256,
+};

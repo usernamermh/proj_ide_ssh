@@ -247,3 +247,74 @@ fi
   const stdout = await runRemoteCommand(environment, script);
   return stdout || fallback;
 }
+
+// 添加新功能：获取用户主目录
+export async function getUserHomeDirectory(environment: EnvironmentRecord): Promise<string> {
+  const stdout = await runRemoteCommand(environment, "echo $HOME");
+  return stdout.trim() || "/";
+}
+
+// 添加新功能：检查路径是否为目录
+export async function isRemotePathDirectory(
+  environment: EnvironmentRecord,
+  remotePath: string,
+): Promise<boolean> {
+  const stdout = await runRemoteCommand(environment, `[ -d ${shellEscape(remotePath)} ] && echo "true" || echo "false"`);
+  return stdout.trim() === "true";
+}
+
+// 添加新功能：获取文件或目录的基础名称
+export async function getRemotePathBasename(remotePath: string): Promise<string> {
+  const normalized = remotePath.replace(/\/+$/, "");
+  const index = normalized.lastIndexOf("/");
+  return index >= 0 ? normalized.slice(index + 1) : normalized;
+}
+
+// 添加新功能：获取远程路径的父目录
+export function getRemotePathDirname(remotePath: string): string {
+  const normalized = remotePath.replace(/\/+$/, "");
+  const index = normalized.lastIndexOf("/");
+  if (index <= 0) {
+    return "/";
+  }
+  return normalized.slice(0, index);
+}
+
+// 添加新功能：规范化远程路径（处理 .. 和 .）
+export function normalizeRemotePath(remotePath: string): string {
+  const parts: string[] = [];
+  const segments = remotePath.split("/").filter((s) => s && s !== ".");
+  
+  for (const segment of segments) {
+    if (segment === "..") {
+      if (parts.length > 0) {
+        parts.pop();
+      }
+    } else {
+      parts.push(segment);
+    }
+  }
+  
+  const result = "/" + parts.join("/");
+  return remotePath.endsWith("/") ? result + "/" : result;
+}
+
+// 添加新功能：检查是否为绝对路径
+export function isRemotePathAbsolute(remotePath: string): boolean {
+  return remotePath.startsWith("/");
+}
+
+// 添加新功能：拼接远程路径
+export function joinRemotePaths(...paths: string[]): string {
+  const filtered = paths.filter((p) => p && p.length > 0);
+  if (filtered.length === 0) {
+    return "/";
+  }
+  
+  const result = filtered
+    .join("/")
+    .replace(/\/+/g, "/")
+    .replace(/\/\.\//g, "/");
+  
+  return normalizeRemotePath(result);
+}

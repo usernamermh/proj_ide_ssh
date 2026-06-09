@@ -85,3 +85,36 @@ export function hasSecret(ref: string, secretPath = DEFAULT_SECRET_PATH): boolea
   const index = loadSecretIndex(secretPath);
   return Boolean(index.secrets[ref]);
 }
+
+// 添加新的函数：删除指定的密钥
+export function deleteSecret(
+  ref: string,
+  secretPath = DEFAULT_SECRET_PATH,
+): void {
+  const index = loadSecretIndex(secretPath);
+  delete index.secrets[ref];
+  saveSecretIndex(index, secretPath);
+}
+
+// 添加新的函数：清除所有密钥
+export function clearAllSecrets(secretPath = DEFAULT_SECRET_PATH): void {
+  saveSecretIndex(
+    {
+      version: 1,
+      secrets: {},
+    },
+    secretPath,
+  );
+}
+
+// 添加新的函数：获取所有密钥引用
+export function listSecretRefs(secretPath = DEFAULT_SECRET_PATH): string[] {
+  const index = loadSecretIndex(secretPath);
+  return Object.keys(index.secrets);
+}
+
+// 添加新的函数：检查密钥是否存在
+export function hasSecrets(secretPath = DEFAULT_SECRET_PATH): boolean {
+  const index = loadSecretIndex(secretPath);
+  return Object.keys(index.secrets).length > 0;
+}

@@ -126,3 +126,38 @@ export async function probeEnvironment(
     throw error;
   }
 }
+
+// 清除指定环境的探针缓存
+export function invalidateProbeCache(environment: EnvironmentRecord): boolean {
+  const cacheKey = probeCacheKey(environment);
+  return probeCache.delete(cacheKey);
+}
+
+// 清除所有探针缓存
+export function clearProbeCache(): void {
+  probeCache.clear();
+}
+
+// 获取探针缓存状态
+export function getProbeCacheStatus(): { size: number; keys: string[] } {
+  return {
+    size: probeCache.size,
+    keys: [...probeCache.keys()],
+  };
+}
+
+// 获取 TCP 探针（不经过缓存）
+export function directTcpProbe(host: string, port: number, timeoutMs = 5000): Promise<TcpProbeResult> {
+  return tcpProbe(host, port, timeoutMs);
+}
+
+// 获取 SSH 探针（不经过缓存）
+export function directSshProbe(environment: EnvironmentRecord, timeoutMs = 8000): Promise<SshProbeResult> {
+  return sshProbe(environment, timeoutMs);
+}
+
+// 强制重新探测环境（清除缓存后探测）
+export async function probeEnvironmentForce(environment: EnvironmentRecord): Promise<EnvironmentProbeResult> {
+  invalidateProbeCache(environment);
+  return probeEnvironment(environment);
+}

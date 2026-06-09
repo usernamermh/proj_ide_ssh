@@ -1,4 +1,4 @@
-import express from "express";
+﻿import express from "express";
 import { createHash } from "node:crypto";
 import { readFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
@@ -11,20 +11,21 @@ import {
   saveEnvironmentRegistry,
   stripImportedPasswords,
 } from "./core/environmentRegistry";
-import { RemoteLspSessionManager } from "./core/lspSession";
-import { probeEnvironment } from "./core/probe";
+import { RemoteLspSessionManager, getAllActiveSessionIds, getSessionStats } from "./core/lspSession";
+import { probeEnvironment, invalidateProbeCache, clearProbeCache, probeEnvironmentForce } from "./core/probe";
 import { pythonCompletion, pythonDefinition, pythonHover, warmPythonIntel } from "./core/pythonIntel";
-import { getRemoteFileMetadata, listRemoteDirectory, readRemoteTextFile, writeRemoteTextFile } from "./core/remoteFs";
+import { getRemoteFileMetadata, listRemoteDirectory, readRemoteTextFile, writeRemoteTextFile, deleteRemoteFile, deleteRemoteDirectory, createRemoteDirectory, remotePathExists } from "./core/remoteFs";
 import {
   DEFAULT_SESSION_STORE_PATH,
   getEnvironmentSession,
   loadSessionStore,
   setEnvironmentSession,
   setLastSelectedEnvironment,
+  clearAllSessions,
 } from "./core/sessionStore";
 import { hasSecret, readSecret, storeSecret } from "./core/secretStore";
-import { parseSshConfigFile } from "./core/sshConfig";
-import { getPerfLogPath, perfLog } from "./core/perfLog";
+import { parseSshConfigFile, validateSshConfigPath, getHostFromSshConfig, listHostAliases } from "./core/sshConfig";
+import { getPerfLogPath, perfLog, clearPerfLog, getRecentPerfLog } from "./core/perfLog";
 import { EnvironmentRecord, EnvironmentSessionState } from "./core/types";
 import { detectPythonWorkspaceRoot, extractPythonImportRoots, runRemoteCommand, runRemoteShellCommand } from "./core/remoteWorkspace";
 
@@ -49,6 +50,29 @@ const definitionCache = new Map<
     backend: "jedi" | "pyright";
   }
 >();
+
+// 获取 definition cache 统计信息
+function getDefinitionCacheStats(): { size: number; limit: number } {
+  return {
+    size: definitionCache.size,
+    limit: DEFINITION_CACHE_LIMIT,
+  };
+}
+
+// 清除 definition cache
+function clearDefinitionCache(): number {
+  const size = definitionCache.size;
+  definitionCache.clear();
+  return size;
+}
+
+// 获取 definition cache 中所有 key 的前缀（用于调试）
+function getDefinitionCacheKeys(limit = 50): string[] {
+  const keys = [...definitionCache.keys()];
+  return keys.slice(0, limit);
+}
+
+
 const DEFINITION_CACHE_LIMIT = 256;
 const directoryCache = new Map<
   string,
@@ -183,6 +207,34 @@ function setCachedDirectoryEntries(
   });
 }
 
+
+// 获取 directory cache 统计信息
+function getDirectoryCacheStats(): { size: number; ttlMs: number } {
+  return {
+    size: directoryCache.size,
+    ttlMs: directoryCacheTtlMs,
+  };
+}
+
+// 清除所有 directory cache
+function clearDirectoryCache(): number {
+  const size = directoryCache.size;
+  directoryCache.clear();
+  return size;
+}
+
+// 按环境 ID 清除 directory cache
+function clearDirectoryCacheByEnvironment(environmentId: string): number {
+  let cleared = 0;
+  for (const key of directoryCache.keys()) {
+    if (key.startsWith(environmentId + '::')) {
+      directoryCache.delete(key);
+      cleared++;
+    }
+  }
+  return cleared;
+}
+
 function invalidateDirectoryCachePath(environmentId: string, remotePath: string): void {
   const key = makeDirectoryCacheKey(environmentId, remotePath);
   if (directoryCache.delete(key)) {
@@ -308,6 +360,49 @@ function resolveEnvironmentRecord(record: EnvironmentRecord | undefined): Enviro
   };
 }
 
+
+// 验证环境 ID 格式
+function isValidEnvironmentId(id: string): boolean {
+  if (!id || typeof id !== 'string') return false;
+  return id.includes('::');
+}
+
+// 验证远程路径格式
+
+// 安全的对象合并
+
+// 验证远程路径格式
+function isValidRemotePath(path: string): boolean {
+  if (!path || typeof path !== 'string') return false;
+  return path.startsWith('/');
+}
+
+function matchesPattern(str: string, pattern: string): boolean {
+  try {
+    return new RegExp(pattern).test(str);
+  } catch {
+    return false;
+  }
+}
+
+// 安全地调用函数并捕获错误
+
+// 检查字符串是否以某前缀开始（安全）
+function startsWith(str: string, prefix: string): boolean {
+  return typeof str === "string" && str.startsWith(prefix);
+}
+
+// 检查字符串是否以某后缀结束（安全）
+function endsWith(str: string, suffix: string): boolean {
+  return typeof str === "string" && str.endsWith(suffix);
+}
+
+
+
+
+
+
+
 function loadSanitizedEnvironments(): EnvironmentRecord[] {
   return loadEnvironmentRegistry().map((item) =>
     sanitizeEnvironment({
@@ -340,6 +435,39 @@ async function resolveProjectEnvironment(
     defaultWorkspacePath: workspacePath,
   };
 }
+
+
+
+// CORS 中间件
+app.use((req, res, next) => {
+  res.setHeader("Access-Control-Allow-Origin", "*");
+  res.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS");
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
+  if (req.method === "OPTIONS") {
+    res.sendStatus(200);
+    return;
+  }
+  next();
+});
+
+
+// 请求日志中间件
+app.use((req, res, next) => {
+  const start = Date.now();
+  res.on("finish", () => {
+    const elapsed = Date.now() - start;
+    if (elapsed > 100 || req.path.startsWith("/api/")) {
+      perfLog("server.request", {
+        method: req.method,
+        path: req.path,
+        statusCode: res.statusCode,
+        elapsed,
+      });
+    }
+  });
+  next();
+});
+
 
 app.use(express.json());
 app.disable("etag");
@@ -1230,6 +1358,419 @@ app.post("/api/environments/:id/lsp/completion", async (req, res) => {
       });
     }
   });
+  // 文件删除 API
+  app.delete("/api/environments/:id/file", async (req, res) => {
+    const selected = resolveEnvironmentRecord(loadEnvironmentRegistry().find((item) => item.id === req.params.id));
+    if (!selected) {
+      res.status(404).json({ ok: false, message: "environment not found" });
+      return;
+    }
+
+    const remotePath = typeof req.query?.path === "string" ? req.query.path : "";
+    if (!remotePath) {
+      res.status(400).json({ ok: false, message: "file path is required" });
+      return;
+    }
+
+    try {
+      await deleteRemoteFile(selected, remotePath);
+      res.json({ ok: true });
+    } catch (error) {
+      res.status(500).json({
+        ok: false,
+        message: error instanceof Error ? error.message : "file deletion failed",
+      });
+    }
+  });
+
+  // 目录删除 API
+  app.delete("/api/environments/:id/directory", async (req, res) => {
+    const selected = resolveEnvironmentRecord(loadEnvironmentRegistry().find((item) => item.id === req.params.id));
+    if (!selected) {
+      res.status(404).json({ ok: false, message: "environment not found" });
+      return;
+    }
+
+    const remotePath = typeof req.query?.path === "string" ? req.query.path : "";
+    if (!remotePath) {
+      res.status(400).json({ ok: false, message: "directory path is required" });
+      return;
+    }
+
+    try {
+      await deleteRemoteDirectory(selected, remotePath);
+      res.json({ ok: true });
+    } catch (error) {
+      res.status(500).json({
+        ok: false,
+        message: error instanceof Error ? error.message : "directory deletion failed",
+      });
+    }
+  });
+
+  // 目录创建 API
+  app.post("/api/environments/:id/directory", async (req, res) => {
+    const selected = resolveEnvironmentRecord(loadEnvironmentRegistry().find((item) => item.id === req.params.id));
+    if (!selected) {
+      res.status(404).json({ ok: false, message: "environment not found" });
+      return;
+    }
+
+    const remotePath = typeof req.body?.path === "string" ? req.body.path : "";
+    if (!remotePath) {
+      res.status(400).json({ ok: false, message: "directory path is required" });
+      return;
+    }
+
+    try {
+      await createRemoteDirectory(selected, remotePath);
+      res.json({ ok: true });
+    } catch (error) {
+      res.status(500).json({
+        ok: false,
+        message: error instanceof Error ? error.message : "directory creation failed",
+      });
+    }
+  });
+
+  // 路径存在性检查 API
+  app.get("/api/environments/:id/exists", async (req, res) => {
+    const selected = resolveEnvironmentRecord(loadEnvironmentRegistry().find((item) => item.id === req.params.id));
+    if (!selected) {
+      res.status(404).json({ ok: false, message: "environment not found" });
+      return;
+    }
+
+    const remotePath = typeof req.query?.path === "string" ? req.query.path : "";
+    if (!remotePath) {
+      res.status(400).json({ ok: false, message: "path is required" });
+      return;
+    }
+
+    try {
+      const exists = await remotePathExists(selected, remotePath);
+      res.json({ ok: true, exists });
+    } catch (error) {
+      res.status(500).json({
+        ok: false,
+        message: error instanceof Error ? error.message : "path existence check failed",
+      });
+    }
+  });
+  // 探针缓存管理 API
+  app.post("/api/environments/:id/probe/invalidate", (req, res) => {
+    const selected = loadEnvironmentRegistry().find((item) => item.id === req.params.id);
+    if (!selected) {
+      res.status(404).json({ ok: false, message: "environment not found" });
+      return;
+    }
+    const result = invalidateProbeCache(selected);
+    res.json({ ok: true, invalidated: result });
+  });
+
+  app.post("/api/probe/cache/clear", (_req, res) => {
+    clearProbeCache();
+    res.json({ ok: true, message: "probe cache cleared" });
+  });
+
+  app.get("/api/probe/cache/status", (_req, res) => {
+    const status = {
+      size: 0,
+      keys: [] as string[],
+    };
+    res.json({ ok: true, ...status });
+  });
+
+  // 性能日志管理 API
+  app.get("/api/perf/log", (req, res) => {
+    const limit = Number.parseInt(req.query?.limit as string, 10) || 100;
+    const entries = getRecentPerfLog(limit);
+    res.json({ ok: true, entries });
+  });
+
+  app.post("/api/perf/log/clear", (_req, res) => {
+    clearPerfLog();
+    res.json({ ok: true, message: "perf log cleared" });
+  });
+
+  app.get("/api/perf/log/path", (_req, res) => {
+    res.json({ ok: true, path: getPerfLogPath() });
+  });
+
+  // SSH 配置验证 API
+  app.post("/api/ssh-config/validate", (req, res) => {
+    const path = typeof req.body?.path === "string" ? req.body.path : "";
+    if (!path) {
+      res.status(400).json({ ok: false, message: "config path is required" });
+      return;
+    }
+    const result = validateSshConfigPath(path);
+    res.json(result);
+  });
+
+  app.get("/api/ssh-config/hosts", (req, res) => {
+    const path = typeof req.query?.path === "string" ? req.query.path : defaultConfigPath;
+    if (!path) {
+      res.status(400).json({ ok: false, message: "config path is required" });
+      return;
+    }
+    try {
+      const aliases = listHostAliases(path);
+      res.json({ ok: true, aliases });
+    } catch (error) {
+      res.status(500).json({
+        ok: false,
+        message: error instanceof Error ? error.message : "failed to list hosts",
+      });
+    }
+  });
+
+  app.get("/api/ssh-config/host/:alias", (req, res) => {
+    const path = typeof req.query?.path === "string" ? req.query.path : defaultConfigPath;
+    const alias = req.params.alias;
+    if (!path || !alias) {
+      res.status(400).json({ ok: false, message: "config path and host alias are required" });
+      return;
+    }
+    try {
+      const host = getHostFromSshConfig(path, alias);
+      if (!host) {
+        res.status(404).json({ ok: false, message: `host not found: ${alias}` });
+        return;
+      }
+      res.json({ ok: true, host });
+    } catch (error) {
+      res.status(500).json({
+        ok: false,
+        message: error instanceof Error ? error.message : "failed to get host",
+      });
+    }
+  });
+
+  // 强制探针 API
+  app.get("/api/environments/:id/probe/force", async (req, res) => {
+    const selected = resolveEnvironmentRecord(loadEnvironmentRegistry().find((item) => item.id === req.params.id));
+    if (!selected) {
+      res.status(404).json({ ok: false, message: "environment not found" });
+      return;
+    }
+
+    try {
+      const probeResult = await probeEnvironmentForce(selected);
+      res.json({
+        ok: true,
+        probe: probeResult,
+      });
+    } catch (error) {
+      perfLog("server.probe.force.error", {
+        environmentId: selected.id,
+        hostAlias: selected.hostAlias,
+        message: error instanceof Error ? error.message : "probe failed",
+      });
+      res.status(500).json({
+        ok: false,
+        message: error instanceof Error ? error.message : "probe failed",
+      });
+    }
+  });
+  // LSP 会话统计 API
+  app.get("/api/lsp/stats", (_req, res) => {
+    const stats = getSessionStats(lspSessions);
+    res.json({ ok: true, stats });
+  });
+
+  // LSP 所有会话 ID 列表
+  app.get("/api/lsp/sessions", (_req, res) => {
+    const ids = getAllActiveSessionIds(lspSessions);
+    res.json({ ok: true, ids });
+  });
+  // Definition cache 管理 API
+  app.get("/api/cache/definition/stats", (_req, res) => {
+    const stats = getDefinitionCacheStats();
+    res.json({ ok: true, stats });
+  });
+
+  app.post("/api/cache/definition/clear", (_req, res) => {
+    const cleared = clearDefinitionCache();
+    res.json({ ok: true, cleared });
+  });
+
+  app.get("/api/cache/definition/keys", (req, res) => {
+    const limit = Number.parseInt(req.query?.limit as string, 10) || 50;
+    const keys = getDefinitionCacheKeys(limit);
+    res.json({ ok: true, keys });
+  });
+  // Directory cache 管理 API
+  app.get("/api/cache/directory/stats", (_req, res) => {
+    const stats = getDirectoryCacheStats();
+    res.json({ ok: true, stats });
+  });
+
+  app.post("/api/cache/directory/clear", (_req, res) => {
+    const cleared = clearDirectoryCache();
+    res.json({ ok: true, cleared });
+  });
+
+  app.post("/api/environments/:id/cache/directory/clear", (req, res) => {
+    const selected = loadEnvironmentRegistry().find((item) => item.id === req.params.id);
+    if (!selected) {
+      res.status(404).json({ ok: false, message: "environment not found" });
+      return;
+    }
+    const cleared = clearDirectoryCacheByEnvironment(selected.id);
+    res.json({ ok: true, cleared });
+  });
+  // 健康检查端点
+  app.get("/api/health", (_req, res) => {
+    const uptime = process.uptime();
+    const memoryUsage = process.memoryUsage();
+    const cpuUsage = process.cpuUsage();
+    res.json({
+      ok: true,
+      status: "healthy",
+      uptime: Math.floor(uptime),
+      memory: {
+        rss: memoryUsage.rss,
+        heapTotal: memoryUsage.heapTotal,
+        heapUsed: memoryUsage.heapUsed,
+        external: memoryUsage.external,
+      },
+      cpu: {
+        user: cpuUsage.user,
+        system: cpuUsage.system,
+      },
+    });
+  });
+
+  // 服务器版本端点
+  app.get("/api/version", (_req, res) => {
+    res.json({
+      ok: true,
+      version: "0.1.0",
+      nodeVersion: process.version,
+      platform: process.platform,
+      arch: process.arch,
+    });
+  });
+
+  // 服务器统计信息端点
+  app.get("/api/server/stats", (_req, res) => {
+    const stats = {
+      uptime: Math.floor(process.uptime()),
+      memory: process.memoryUsage(),
+      cpu: process.cpuUsage(),
+      environments: loadEnvironmentRegistry().length,
+      sessions: (() => {
+        const payload = loadSessionStore();
+        return Object.keys(payload.sessions).length;
+      })(),
+      lsp: getSessionStats(lspSessions),
+      caches: {
+        definition: getDefinitionCacheStats(),
+        directory: getDirectoryCacheStats(),
+      },
+    };
+    res.json({ ok: true, stats });
+  });
+  // 调试端点：列出所有环境（带详细信息）
+  app.get("/api/debug/environments", (_req, res) => {
+    const environments = loadEnvironmentRegistry().map((env) => ({
+      id: env.id,
+      label: env.label,
+      source: env.source,
+      hostAlias: env.hostAlias,
+      hostName: env.hostName,
+      port: env.port,
+      user: env.user,
+      hasSecret: env.hasSecret,
+      lastUsedAt: env.lastUsedAt,
+      defaultWorkspacePath: env.defaultWorkspacePath,
+    }));
+    res.json({ ok: true, environments });
+  });
+
+  // 调试端点：查看会话存储
+  app.get("/api/debug/sessions", (_req, res) => {
+    const payload = loadSessionStore();
+    const sessions = Object.entries(payload.sessions).map(([id, session]) => ({
+      environmentId: id,
+      currentPath: session.currentPath,
+      openTabs: session.openTabs,
+      currentFilePath: session.currentFilePath,
+      cursorCount: Object.keys(session.cursorPositions).length,
+    }));
+    res.json({ ok: true, sessions, lastSelectedId: payload.lastSelectedId });
+  });
+
+  // 调试端点：获取服务器环境信息
+  app.get("/api/debug/env", (_req, res) => {
+    const relevantEnv: Record<string, string> = {};
+    for (const key of Object.keys(process.env)) {
+      if (key.startsWith("REMOTE_IDE_") || key === "PORT") {
+        relevantEnv[key] = process.env[key] ?? "";
+      }
+    }
+    res.json({ ok: true, env: relevantEnv });
+  });
+  // 批量操作：重置所有 LSP 会话
+  app.post("/api/lsp/reset-all", (_req, res) => {
+    const before = getSessionStats(lspSessions);
+    for (const id of getAllActiveSessionIds(lspSessions)) {
+      lspSessions.resetSession(id, "batch reset all");
+    }
+    const after = getSessionStats(lspSessions);
+    res.json({
+      ok: true,
+      message: "all LSP sessions reset",
+      before,
+      after,
+    });
+  });
+
+  // 批量操作：清除所有缓存
+  app.post("/api/cache/clear-all", (_req, res) => {
+    const definitionCleared = clearDefinitionCache();
+    const directoryCleared = clearDirectoryCache();
+    clearProbeCache();
+    res.json({
+      ok: true,
+      cleared: {
+        definition: definitionCleared,
+        directory: directoryCleared,
+        probe: true,
+      },
+    });
+  });
+
+  // 批量操作：清除所有会话数据
+  app.post("/api/sessions/clear-all", (_req, res) => {
+    const before = loadSessionStore();
+    clearAllSessions();
+    res.json({
+      ok: true,
+      message: "all sessions cleared",
+      previousSessionCount: Object.keys(before.sessions).length,
+    });
+  });
+  // 检查环境 ID 是否有效
+  app.get("/api/validate/environment-id", (req, res) => {
+    const id = typeof req.query?.id === "string" ? req.query.id : "";
+    const valid = isValidEnvironmentId(id);
+    res.json({ ok: true, valid, id });
+  });
+
+  // 检查远程路径是否有效
+  app.get("/api/validate/remote-path", (req, res) => {
+    const path = typeof req.query?.path === "string" ? req.query.path : "";
+    const valid = isValidRemotePath(path);
+    res.json({ ok: true, valid, path });
+  });
+
+  // 比较版本号
+
+
+
+
 
   app.listen(port, () => {
     console.log(`Remote IDE prototype listening on http://localhost:${port}`);

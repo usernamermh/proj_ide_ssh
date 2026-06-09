@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+﻿import { readFileSync, existsSync } from "node:fs";
 import { ImportedSshProfile } from "./types";
 
 function stripQuotes(value: string): string {
@@ -77,4 +77,27 @@ export function parseSshConfigFile(path: string): ImportedSshProfile[] {
   }
 
   return profiles.filter((profile) => profile.hostAlias && profile.hostName);
+}
+
+// 添加新功能：验证 SSH 配置文件的路径
+export function validateSshConfigPath(path: string): { ok: boolean; message: string } {
+  if (!path || typeof path !== "string") {
+    return { ok: false, message: "SSH config path is required" };
+  }
+  if (!existsSync(path)) {
+    return { ok: false, message: `SSH config file not found: ${path}` };
+  }
+  return { ok: true, message: "SSH config file is valid" };
+}
+
+// 添加新功能：从配置文件获取特定主机的信息
+export function getHostFromSshConfig(path: string, hostAlias: string): ImportedSshProfile | null {
+  const profiles = parseSshConfigFile(path);
+  return profiles.find((p) => p.hostAlias === hostAlias) ?? null;
+}
+
+// 添加新功能：获取配置文件中所有主机别名列表
+export function listHostAliases(path: string): string[] {
+  const profiles = parseSshConfigFile(path);
+  return profiles.map((p) => p.hostAlias);
 }

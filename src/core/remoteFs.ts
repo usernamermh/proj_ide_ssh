@@ -319,3 +319,128 @@ export async function writeRemoteTextFile(
     }
   }
 }
+
+// 添加文件删除功能
+export async function deleteRemoteFile(
+  environment: EnvironmentRecord,
+  remotePath: string,
+): Promise<void> {
+  const cacheKey = environmentCacheKey(environment);
+  const { conn, sftp } = await connectSftp(environment);
+  try {
+    await new Promise<void>((resolve, reject) => {
+      sftp.unlink(remotePath, (error) => {
+        if (error) {
+          reject(error ?? new Error(`failed to delete remote file: ${remotePath}`));
+          return;
+        }
+        resolve();
+      });
+    });
+    perfLog("remoteFs.deleteFile", {
+      hostAlias: environment.hostAlias,
+      remotePath,
+    });
+  } finally {
+    const session = await sftpSessionCache.get(cacheKey);
+    if (session?.conn === conn) {
+      scheduleSessionDisposal(cacheKey, session);
+    } else {
+      conn.end();
+    }
+  }
+}
+
+// 添加目录删除功能
+export async function deleteRemoteDirectory(
+  environment: EnvironmentRecord,
+  remotePath: string,
+): Promise<void> {
+  const cacheKey = environmentCacheKey(environment);
+  const { conn, sftp } = await connectSftp(environment);
+  try {
+    await new Promise<void>((resolve, reject) => {
+      sftp.rmdir(remotePath, (error) => {
+        if (error) {
+          reject(error ?? new Error(`failed to delete remote directory: ${remotePath}`));
+          return;
+        }
+        resolve();
+      });
+    });
+    perfLog("remoteFs.deleteDirectory", {
+      hostAlias: environment.hostAlias,
+      remotePath,
+    });
+  } finally {
+    const session = await sftpSessionCache.get(cacheKey);
+    if (session?.conn === conn) {
+      scheduleSessionDisposal(cacheKey, session);
+    } else {
+      conn.end();
+    }
+  }
+}
+
+// 添加创建目录功能
+export async function createRemoteDirectory(
+  environment: EnvironmentRecord,
+  remotePath: string,
+): Promise<void> {
+  const cacheKey = environmentCacheKey(environment);
+  const { conn, sftp } = await connectSftp(environment);
+  try {
+    await new Promise<void>((resolve, reject) => {
+      sftp.mkdir(remotePath, (error) => {
+        if (error) {
+          reject(error ?? new Error(`failed to create remote directory: ${remotePath}`));
+          return;
+        }
+        resolve();
+      });
+    });
+    perfLog("remoteFs.createDirectory", {
+      hostAlias: environment.hostAlias,
+      remotePath,
+    });
+  } finally {
+    const session = await sftpSessionCache.get(cacheKey);
+    if (session?.conn === conn) {
+      scheduleSessionDisposal(cacheKey, session);
+    } else {
+      conn.end();
+    }
+  }
+}
+
+// 添加检查路径是否存在
+export async function remotePathExists(
+  environment: EnvironmentRecord,
+  remotePath: string,
+): Promise<boolean> {
+  const cacheKey = environmentCacheKey(environment);
+  const { conn, sftp } = await connectSftp(environment);
+  try {
+    const exists = await new Promise<boolean>((resolve, reject) => {
+      sftp.stat(remotePath, (error) => {
+        if (error) {
+          if (error.message.includes("ENOENT") || error.message.includes("No such file")) {
+            resolve(false);
+            return;
+          }
+          reject(error);
+          return;
+        }
+        resolve(true);
+      });
+    });
+    return exists;
+  } finally {
+    const session = await sftpSessionCache.get(cacheKey);
+    if (session?.conn === conn) {
+      scheduleSessionDisposal(cacheKey, session);
+    } else {
+      conn.end();
+    }
+  }
+}

@@ -773,3 +773,45 @@ export class RemoteLspSessionManager {
     return uriToRemotePath(uri);
   }
 }
+
+// 获取所有活跃会话的 ID 列表
+export function getAllActiveSessionIds(manager: RemoteLspSessionManager): string[] {
+  return [...manager["sessions"].keys()];
+}
+
+// 重置所有会话
+export function resetAllSessions(manager: RemoteLspSessionManager, reason = "all sessions reset"): void {
+  for (const envId of manager["sessions"].keys()) {
+    manager.resetSession(envId, reason);
+  }
+}
+
+// 获取会话统计信息
+export function getSessionStats(manager: RemoteLspSessionManager): {
+  count: number;
+  connected: number;
+  initialized: number;
+  withOpenDocuments: number;
+} {
+  let connected = 0;
+  let initialized = 0;
+  let withOpenDocuments = 0;
+
+  for (const session of manager["sessions"].values()) {
+    const status = session.getStatus() as {
+      connected?: boolean;
+      initialized?: boolean;
+      openDocuments?: string[];
+    };
+    if (status.connected) connected++;
+    if (status.initialized) initialized++;
+    if (status.openDocuments && status.openDocuments.length > 0) withOpenDocuments++;
+  }
+
+  return {
+    count: manager["sessions"].size,
+    connected,
+    initialized,
+    withOpenDocuments,
+  };
+}

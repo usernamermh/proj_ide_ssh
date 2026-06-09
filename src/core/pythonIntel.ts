@@ -1,4 +1,4 @@
-import { Client, ClientChannel } from "ssh2";
+﻿import { Client, ClientChannel } from "ssh2";
 import {
   EnvironmentRecord,
   LspCompletionItem,
@@ -292,9 +292,7 @@ export async function pythonCompletion(
   return payload.completions ?? [];
 }
 
-export async function warmPythonIntel(environment: EnvironmentRecord): Promise<void> {
-  void environment;
-}
+
 
 function pathDir(path: string): string {
   const normalized = path.replace(/\/+$/, "");
@@ -303,4 +301,29 @@ function pathDir(path: string): string {
     return "/";
   }
   return normalized.slice(0, index);
+}
+
+// 完善 warmPythonIntel 实现 - 预热 Python Jedi 环境
+export async function warmPythonIntel(environment: EnvironmentRecord): Promise<void> {
+  if (!environment.defaultWorkspacePath) {
+    return;
+  }
+
+  const payload: PythonIntelPayload = {
+    mode: "completion",
+    workspacePath: environment.defaultWorkspacePath,
+    path: environment.defaultWorkspacePath,
+    content: "# Warm up Jedi\nimport sys",
+    line: 1,
+    character: 0,
+  };
+
+  try {
+    // 异步预热，不阻塞主流程
+    runPythonIntelRequest(environment, payload).catch(() => {
+      // 预热失败静默处理
+    });
+  } catch {
+    // 预热失败静默处理
+  }
 }

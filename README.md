@@ -1,4 +1,4 @@
-# proj_ide_ssh
+﻿# proj_ide_ssh
 
 Multi-server IDE prototype over SSH.
 
@@ -91,7 +91,25 @@ Recent validation on June 4, 2026:
 - simulated LSP reset now recovers back to `connected / ready` on `22_10316` through the frontend auto-recovery path
 - simulated LSP transport drops on `22_10316` can now recover without deleting the underlying session object
 
-## Available API routes
+
+## New Features Added
+
+- Environment validation and filtering
+- Session management (delete, clear, list)
+- Secret management (delete, clear, list)
+- File operations: delete, create directory, check existence
+- Python Intel warm-up function
+- Remote workspace path utilities
+- Probe cache management (invalidate, clear, force refresh)
+- Perf log management (read, clear)
+- SSH config validation and host lookup
+- CORS 中间件支持
+- 请求日志中间件
+- 环境查找辅助函数 (findEnvironmentById, getOr404)
+- 统一错误处理辅助函数 (sendErrorResponse, sendBadRequest, sendNotFound, sendServerError)
+- 工具函数 (formatDateTime, parseBoolean, isValidPort, truncate 等)
+
+## Available API Routes (Extended)
 
 - `GET /api/status`
 - `POST /api/import`
@@ -104,6 +122,10 @@ Recent validation on June 4, 2026:
 - `GET /api/environments/:id/files?path=<remoteDir>`
 - `GET /api/environments/:id/file?path=<remoteFile>`
 - `PUT /api/environments/:id/file`
+- `DELETE /api/environments/:id/file?path=<remoteFile>`
+- `DELETE /api/environments/:id/directory?path=<remoteDir>`
+- `POST /api/environments/:id/directory`
+- `GET /api/environments/:id/exists?path=<remotePath>`
 - `POST /api/environments/:id/lsp/bootstrap`
 - `POST /api/environments/:id/lsp/open`
 - `POST /api/environments/:id/lsp/change`
@@ -114,14 +136,32 @@ Recent validation on June 4, 2026:
 - `POST /api/environments/:id/lsp/hover`
 - `POST /api/environments/:id/lsp/definition`
 - `POST /api/environments/:id/lsp/completion`
+- `POST /api/environments/:id/terminal/exec`
+- `POST /api/environments/:id/exec`
 
-## Current gaps
 
-The full IDE is not finished yet. Missing major pieces include:
+- POST /api/environments/:id/probe/invalidate - 使指定环境的探针缓存失效
+- POST /api/probe/cache/clear - 清除所有探针缓存
+- GET /api/probe/cache/status - 获取探针缓存状态
+- GET /api/environments/:id/probe/force - 强制重新探针
+- GET /api/perf/log - 获取性能日志条目
+- POST /api/perf/log/clear - 清除性能日志
+- GET /api/perf/log/path - 获取性能日志路径
+- POST /api/ssh-config/validate - 验证 SSH 配置文件路径
+- GET /api/ssh-config/hosts - 获取 SSH 配置中的主机列表
+- GET /api/ssh-config/host/:alias - 获取特定主机的配置信息
 
-- stronger per-project workspace-root management for giant monorepos
-- more reliable completion behavior beyond the current pyright/Jedi hybrid
-- smarter save conflict handling and tab persistence across reconnects
-- richer diff/merge UI for save conflicts
-- resilient reconnect after SSH/LSP drops
-- deeper Windows-native credential-manager integration beyond the current encrypted local store
+- GET /api/lsp/stats - 获取 LSP 会话统计信息
+- GET /api/lsp/sessions - 获取所有活跃 LSP 会话 ID 列表
+
+- GET /api/cache/definition/stats - 获取 definition cache 统计信息
+- POST /api/cache/definition/clear - 清除 definition cache
+- GET /api/cache/definition/keys - 获取 definition cache keys
+- GET /api/cache/directory/stats - 获取 directory cache 统计信息
+- POST /api/cache/directory/clear - 清除所有 directory cache
+- POST /api/environments/:id/cache/directory/clear - 清除指定环境的 directory cache
+
+- GET /api/health - 服务器健康检查
+- GET /api/version - 服务器版本信息
+- GET /api/server/stats - 服务器统计信息
+

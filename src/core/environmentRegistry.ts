@@ -100,3 +100,73 @@ export function stripImportedPasswords(records: EnvironmentRecord[]): Environmen
     importedPassword: undefined,
   }));
 }
+
+// 添加新的函数：验证环境记录的有效性
+export function isValidEnvironmentRecord(record: EnvironmentRecord): boolean {
+  return Boolean(
+    record &&
+    typeof record.id === "string" &&
+    record.id.length > 0 &&
+    typeof record.hostAlias === "string" &&
+    record.hostAlias.length > 0 &&
+    typeof record.hostName === "string" &&
+    record.hostName.length > 0 &&
+    typeof record.user === "string" &&
+    record.user.length > 0 &&
+    typeof record.port === "number" &&
+    record.port > 0 &&
+    record.port <= 65535
+  );
+}
+
+// 添加新的函数：过滤出有效的环境记录
+export function filterValidEnvironments(records: EnvironmentRecord[]): EnvironmentRecord[] {
+  return records.filter(isValidEnvironmentRecord);
+}
+
+// 添加新的函数：根据ID查找环境
+export function findEnvironmentById(
+  records: EnvironmentRecord[],
+  id: string,
+): EnvironmentRecord | undefined {
+  return records.find((item) => item.id === id);
+}
+
+// 添加新的函数：删除指定ID的环境
+export function removeEnvironment(
+  records: EnvironmentRecord[],
+  envId: string,
+): EnvironmentRecord[] {
+  return records.filter((item) => item.id !== envId);
+}
+
+// 添加新的函数：清空所有环境
+export function clearAllEnvironments(): EnvironmentRecord[] {
+  return [];
+}
+
+// 添加新的函数：获取最近使用的环境
+export function getRecentEnvironments(
+  records: EnvironmentRecord[],
+  limit: number = 5,
+): EnvironmentRecord[] {
+  return [...records]
+    .filter((item) => item.lastUsedAt)
+    .sort((a, b) => {
+      const aTime = new Date(a.lastUsedAt ?? "").getTime();
+      const bTime = new Date(b.lastUsedAt ?? "").getTime();
+      return bTime - aTime;
+    })
+    .slice(0, limit);
+}
+
+// 添加新的函数：更新环境信息
+export function updateEnvironment(
+  records: EnvironmentRecord[],
+  envId: string,
+  updates: Partial<EnvironmentRecord>,
+): EnvironmentRecord[] {
+  return records.map((item) =>
+    item.id === envId ? { ...item, ...updates } : item
+  );
+}
