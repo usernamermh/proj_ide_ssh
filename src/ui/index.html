@@ -3,7 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Remote IDE Prototype</title>
+    <title>Remote IDE</title>
     <style>
       :root {
         --bg-1: #f7f3ea;
@@ -850,10 +850,10 @@
         right: 30px;
         bottom: 12px;
         z-index: 8;
-        grid-template-rows: auto auto minmax(0, 1fr) auto;
-        gap: 12px;
-        min-height: 180px;
-        max-height: 185px;
+        grid-template-rows: auto minmax(0, 1fr) auto;
+        gap: 10px;
+        min-height: 196px;
+        max-height: 196px;
         padding: 10px;
         border: 1px solid var(--line);
         border-radius: 16px;
@@ -903,16 +903,20 @@
         border-radius: 12px;
         background: #1b1d21;
         color: #d6deeb;
-        min-height: 88px;
-        max-height: 122px;
+        min-height: 96px;
         font: 12px/1.45 Consolas, "Cascadia Mono", monospace;
         white-space: pre-wrap;
       }
 
+      .terminal-cwd {
+        display: none;
+      }
+
       .terminal-form {
         display: flex;
-        align-items: center; 
+        align-items: center;
         gap: 8px;
+        min-height: 36px;
       }
 
       .terminal-input {
@@ -1035,6 +1039,7 @@
                     <div id="terminalTabs" class="terminal-tabs"></div>
                     <button id="newTerminalButton" class="secondary">New Terminal</button>
                   </div>
+                  <div id="terminalCwd" class="terminal-cwd">No terminal selected.</div>
                   <pre id="terminalOutput" class="terminal-output">(no terminal output)</pre>
                   <div class="terminal-form">
                     <input id="terminalInput" class="terminal-input" type="text" placeholder="Enter a remote shell command" />
@@ -1357,7 +1362,11 @@
           };
           terminalTabs.appendChild(button);
         }
-        terminalCwd.textContent = active ? `cwd: ${active.cwd}` : "No terminal selected.";
+        if (terminalCwd) {
+          terminalCwd.textContent = active ? `cwd: ${active.cwd}` : "No terminal selected.";
+        }
+        terminalOutput.textContent = active ? active.output.join("\n") || "(no terminal output)" : "(no terminal output)";
+        terminalOutput.scrollTop = terminalOutput.scrollHeight;
         terminalInput.disabled = !active || active.running;
         terminalRunButton.disabled = !active || active.running;
         if (active && !active.running) {
