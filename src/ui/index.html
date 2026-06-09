@@ -17,6 +17,7 @@
         --warn: #b45b30;
         --code: #161616;
         --workspace-height: 94vh;
+        --explorer-width: 264px;
       }
 
       * {
@@ -86,11 +87,58 @@
 
       .workspace-grid {
         display: grid;
-        gap: 16px;
-        grid-template-columns: 264px minmax(0, 1fr);
+        gap: 0;
+        grid-template-columns: minmax(200px, var(--explorer-width)) 28px minmax(0, 1fr);
         align-items: stretch;
         min-height: 0;
         overflow: hidden;
+      }
+
+      .workspace-resizer {
+        position: relative;
+        min-height: 0;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+      }
+
+      .workspace-resizer::before {
+        content: "";
+        position: absolute;
+        top: 16px;
+        bottom: 16px;
+        left: 50%;
+        width: 1px;
+        transform: translateX(-50%);
+        background: rgba(36, 33, 29, 0.12);
+      }
+
+      .resize-handle {
+        position: relative;
+        z-index: 1;
+        width: 18px;
+        height: 18px;
+        padding: 0;
+        border-radius: 999px;
+        border: 1px solid rgba(20, 95, 85, 0.22);
+        background: rgba(255, 252, 247, 0.96);
+        box-shadow: 0 10px 22px rgba(48, 35, 18, 0.12);
+        cursor: col-resize;
+        touch-action: none;
+      }
+
+      .resize-handle::before {
+        content: "";
+        position: absolute;
+        inset: 5px;
+        border-radius: 999px;
+        background: rgba(20, 95, 85, 0.16);
+      }
+
+      .workspace-grid.resizing,
+      .workspace-grid.resizing * {
+        cursor: col-resize !important;
+        user-select: none;
       }
 
       .card {
@@ -143,6 +191,14 @@
         min-height: var(--workspace-height);
         max-height: var(--workspace-height);
         overflow: hidden;
+      }
+
+      .workspace-card {
+        margin-right: 8px;
+      }
+
+      .editor-card {
+        margin-left: 8px;
       }
 
       .toolbar {
@@ -955,6 +1011,10 @@
           grid-template-columns: 1fr;
         }
 
+        .workspace-resizer {
+          display: none;
+        }
+
         .card-inner {
           min-height: auto;
         }
@@ -1012,6 +1072,16 @@
               <div id="currentPath" class="pathbar">No environment selected</div>
               <div id="explorer" class="explorer-list"></div>
             </div>
+          </div>
+
+          <div class="workspace-resizer">
+            <button
+              id="workspaceResizeHandle"
+              class="resize-handle"
+              type="button"
+              aria-label="Resize explorer and editor panels"
+              title="Drag to resize panels"
+            ></button>
           </div>
 
           <div class="card editor-card">
@@ -1127,6 +1197,7 @@
       const terminalInput = document.getElementById("terminalInput");
       const terminalRunButton = document.getElementById("terminalRunButton");
       const newTerminalButton = document.getElementById("newTerminalButton");
+      const workspaceResizeHandle = document.getElementById("workspaceResizeHandle");
             let monacoAmdRequire = null;
 
             function createEmptySessionState() {
@@ -1574,28 +1645,11 @@
         const preferred = state.environments.find((env) => env.id === state.preferredEnvironmentId);
         const summaryEnv = selected || preferred || null;
         if (!summaryEnv) {
-          activeEnvSummary.innerHTML = `
-            <div class="env-summary-title">
-              <strong>No active environment</strong>
-            </div>
-          `;
+          activeEnvSummary.innerHTML = "";
           return;
         }
         const isConnected = Boolean(selected);
-        const probeStatus = getProbePresentation(summaryEnv.id);
-        const resumeSession = getEnvironmentSession(summaryEnv.id, summaryEnv.defaultWorkspacePath || null);
-        const workspaceRoot = isConnected && state.currentFilePath ? state.workspaceRoots.get(state.currentFilePath) : null;
-        const lspLabel = isConnected && state.currentLspStatus
-          ? `${state.currentLspStatus.connected ? "connected" : "idle"} / ${
-              state.currentLspStatus.initialized ? "ready" : "starting"
-            }`
-          : "not connected";
-        const titleLabel = isConnected ? summaryEnv.hostAlias : `Current environment: ${summaryEnv.hostAlias}`;
         activeEnvSummary.innerHTML = `
-          <div class="env-summary-title">
-            <strong>${escapeHtml(titleLabel)}</strong>
-            <span class="${probeStatus.className}">${escapeHtml(isConnected ? probeStatus.label : "status: idle")}</span>
-          </div>
           <div class="env-summary-grid">
             <div>
               <span class="mini">host</span>
@@ -3804,26 +3858,73 @@
         }
       });
 
-      // Responsive grid
+      // Resizable workspace split
       const wg = document.querySelector(".workspace-grid");
-      if (wg) wg.style.gridTemplateColumns = "minmax(180px, 22vw) minmax(0, 1fr)";
+      let explorerWidth = 264;
+      let isResizingWorkspace = false;
 
-      // Handle resize
-      window.addEventListener("resize", () => {
+      function clampExplorerWidth(nextWidth) {
+        if (!wg) {
+          return nextWidth;
+        }
+        const bounds = wg.getBoundingClientRect();
+        const minWidth = 200;
+        const maxWidth = Math.max(minWidth, Math.min(520, bounds.width * 0.55));
+        return Math.min(Math.max(nextWidth, minWidth), maxWidth);
+      }
+
+      function applyWorkspaceGridLayout() {
         if (!wg) {
           return;
         }
-        if (window.innerWidth <= 800) {
+        if (window.innerWidth <= 1160) {
           wg.style.gridTemplateColumns = "1fr";
-          wg.style.gridTemplateRows = "auto 1fr";
-        } else if (window.innerWidth <= 1000) {
-          wg.style.gridTemplateColumns = "minmax(150px, 18vw) minmax(0, 1fr)";
-          wg.style.gridTemplateRows = "";
-        } else {
-          wg.style.gridTemplateColumns = "minmax(180px, 22vw) minmax(0, 1fr)";
-          wg.style.gridTemplateRows = "";
+          wg.style.gridTemplateRows = "auto auto";
+          return;
         }
+        explorerWidth = clampExplorerWidth(explorerWidth);
+        document.documentElement.style.setProperty("--explorer-width", `${explorerWidth}px`);
+        wg.style.gridTemplateColumns = `minmax(200px, ${explorerWidth}px) 28px minmax(0, 1fr)`;
+        wg.style.gridTemplateRows = "";
+      }
+
+      function stopWorkspaceResize() {
+        isResizingWorkspace = false;
+        wg?.classList.remove("resizing");
+      }
+
+      function handleWorkspaceResizeMove(event) {
+        if (!isResizingWorkspace || !wg) {
+          return;
+        }
+        const bounds = wg.getBoundingClientRect();
+        explorerWidth = clampExplorerWidth(event.clientX - bounds.left - 14);
+        applyWorkspaceGridLayout();
+      }
+
+      if (workspaceResizeHandle && wg) {
+        workspaceResizeHandle.addEventListener("pointerdown", (event) => {
+          if (window.innerWidth <= 1160) {
+            return;
+          }
+          isResizingWorkspace = true;
+          wg.classList.add("resizing");
+          workspaceResizeHandle.setPointerCapture?.(event.pointerId);
+          event.preventDefault();
+        });
+        workspaceResizeHandle.addEventListener("pointermove", handleWorkspaceResizeMove);
+        workspaceResizeHandle.addEventListener("pointerup", stopWorkspaceResize);
+        workspaceResizeHandle.addEventListener("pointercancel", stopWorkspaceResize);
+      }
+
+      window.addEventListener("pointermove", handleWorkspaceResizeMove);
+      window.addEventListener("pointerup", stopWorkspaceResize);
+
+      // Handle resize
+      window.addEventListener("resize", () => {
+        applyWorkspaceGridLayout();
       });
+      applyWorkspaceGridLayout();
 
       window.addEventListener("beforeunload", () => {
         persistSelectedEnvironmentSession();
