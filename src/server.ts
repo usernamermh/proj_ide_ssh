@@ -793,12 +793,27 @@ app.post("/api/environments/:id/lsp/bootstrap", async (req, res) => {
     return;
   }
 
+  const remotePath = typeof req.body?.path === "string" ? req.body.path : "";
+  const workspacePathHint = typeof req.body?.workspacePath === "string" ? req.body.workspacePath : "";
+
   try {
-    const session = lspSessions.getSession(selected);
+    let envForFile = selected;
+    if (workspacePathHint) {
+      envForFile = {
+        ...selected,
+        id: `${selected.id}::workspace::${workspacePathHint}`,
+        defaultWorkspacePath: workspacePathHint,
+      };
+    } else if (remotePath) {
+      envForFile = await resolveProjectEnvironment(selected, remotePath);
+    }
+
+    const session = lspSessions.getSession(envForFile);
     await session.ensureStarted();
     res.json({
       ok: true,
       status: session.getStatus(),
+      environmentId: envForFile.id,
     });
   } catch (error) {
     res.status(500).json({
@@ -1282,9 +1297,15 @@ app.post("/api/environments/:id/lsp/completion", async (req, res) => {
       return;
     }
 
-    const startedAt = Date.now();
-    try {
-      const result = await runRemoteShellCommand(selected, command, cwd);
+  const startedAt = Date.now();
+  perfLog("server.terminal.exec.requested", {
+    environmentId: selected.id,
+    hostAlias: selected.hostAlias,
+    cwd,
+    command,
+  });
+  try {
+    const result = await runRemoteShellCommand(selected, command, cwd);
       const mutates = commandLikelyMutatesFilesystem(command);
       const refreshDirectories = mutates ? inferMutationDirectories(command, cwd, result.cwd) : [];
       if (mutates) {

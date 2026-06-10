@@ -7,6 +7,121 @@ import {
   LspPosition,
 } from "./types";
 
+// ========== 连接缓存池 ==========
+interface PythonIntelSession {
+  conn: Client;
+  stream: ClientChannel | null;
+  lastActiveAt: number;
+  heartbeatTimer: ReturnType<typeof setInterval> | null;
+}
+
+const pythonIntelCache = new Map<string, PythonIntelSession>();
+const PYTHON_INTEL_IDLE_TIMEOUT_MS = 60000; // 60秒无活动自动关闭
+const HEARTBEAT_INTERVAL_MS = 10000; // 10秒心跳保活
+
+function getPythonIntelCacheKey(env: EnvironmentRecord): string {
+  return `${env.user}@${env.hostName}:${env.port}`;
+}
+
+function isConnectionAlive(session: PythonIntelSession): boolean {
+  // 检查连接是否仍然可用
+  try {
+    // 使用类型断言检查内部状态
+    const conn = session.conn as unknown as { _channel?: { closing?: boolean } };
+    return session.conn !== null && conn._channel !== undefined && conn._channel?.closing !== true;
+  } catch {
+    return false;
+  }
+}
+
+function cleanupSession(session: PythonIntelSession): void {
+  if (session.heartbeatTimer) {
+    clearInterval(session.heartbeatTimer);
+    session.heartbeatTimer = null;
+  }
+  try {
+    session.stream?.close();
+  } catch { /* ignore */ }
+  try {
+    session.conn?.end();
+  } catch { /* ignore */ }
+}
+
+// 清理过期连接（每30秒检查一次）
+setInterval(() => {
+  const now = Date.now();
+  const entries = Array.from(pythonIntelCache.entries());
+  for (const [key, session] of entries) {
+    if (now - session.lastActiveAt > PYTHON_INTEL_IDLE_TIMEOUT_MS) {
+      cleanupSession(session);
+      pythonIntelCache.delete(key);
+    }
+  }
+}, 30000);
+
+// 获取或创建Python Intel专用连接
+async function getOrCreatePythonIntelConnection(
+  environment: EnvironmentRecord
+): Promise<PythonIntelSession> {
+  const cacheKey = getPythonIntelCacheKey(environment);
+  let session = pythonIntelCache.get(cacheKey);
+
+  if (session && isConnectionAlive(session)) {
+    session.lastActiveAt = Date.now();
+    return session;
+  }
+
+  // 连接已失效，清理后重建
+  if (session) {
+    cleanupSession(session);
+    pythonIntelCache.delete(cacheKey);
+  }
+
+  // 新建连接
+  const conn = await new Promise<Client>((resolve, reject) => {
+    const c = new Client();
+    c.on("ready", () => resolve(c));
+    c.on("error", reject);
+    c.connect({
+      host: environment.hostName,
+      port: environment.port,
+      username: environment.user,
+      password: environment.importedPassword || undefined,
+      readyTimeout: 8000,
+      tryKeyboard: Boolean(environment.importedPassword),
+      keepaliveInterval: 5000,
+      keepaliveCountMax: 3,
+    });
+  });
+
+  // 创建session并启动心跳
+  const newSession: PythonIntelSession = {
+    conn,
+    stream: null,
+    lastActiveAt: Date.now(),
+    heartbeatTimer: null,
+  };
+
+  // 心跳保活
+  newSession.heartbeatTimer = setInterval(async () => {
+    const s = pythonIntelCache.get(cacheKey);
+    if (!s || !isConnectionAlive(s)) {
+      return;
+    }
+    // 发送心跳命令
+    s.conn.exec("echo >/dev/null 2>&1", (err) => {
+      if (err) {
+        // 心跳失败，可能连接已断开
+        cleanupSession(s);
+        pythonIntelCache.delete(cacheKey);
+      }
+    });
+  }, HEARTBEAT_INTERVAL_MS);
+
+  pythonIntelCache.set(cacheKey, newSession);
+  return newSession;
+}
+
 interface PythonIntelPayload {
   mode: "hover" | "definition" | "completion";
   workspacePath: string;
@@ -143,8 +258,11 @@ async function runPythonIntelRequest(
     `import base64; exec(base64.b64decode("${encoded}").decode("utf-8"))`,
   )}`;
 
+  // 获取复用连接
+  const session = await getOrCreatePythonIntelConnection(environment);
+  const conn = session.conn;
+
   return new Promise((resolve, reject) => {
-    const conn = new Client();
     let settled = false;
     let buffer = "";
     let stream: ClientChannel | null = null;
@@ -154,13 +272,9 @@ async function runPythonIntelRequest(
         return;
       }
       settled = true;
+      // 只关闭stream，不关闭连接（复用）
       try {
         stream?.close();
-      } catch {
-        // ignore
-      }
-      try {
-        conn.end();
       } catch {
         // ignore
       }
@@ -192,47 +306,40 @@ async function runPythonIntelRequest(
       }
     };
 
-    conn
-      .on("ready", () => {
-        conn.exec(command, (error, channel) => {
-          if (error || !channel) {
-            finish(error ?? new Error("failed to start remote python intel command"));
-            return;
-          }
-          stream = channel;
-          channel.on("data", (chunk: Buffer) => {
-            buffer += chunk.toString("utf8");
-            handleBuffer();
-          });
-          channel.stderr.on("data", (chunk: Buffer) => {
-            const message = chunk.toString("utf8").trim();
-            if (message) {
-              finish(new Error(message));
-            }
-          });
-          channel.on("close", () => {
-            if (!settled) {
-              finish(new Error("remote python intel stream closed before responding"));
-            }
-          });
-          channel.on("error", (streamError: Error) => {
-            finish(streamError);
-          });
-          channel.write(`${JSON.stringify({ id: 1, payload })}\n`);
-        });
-      })
-      .on("error", (error: Error) => {
-        finish(error);
-      })
-      .connect({
-        host: environment.hostName,
-        port: environment.port,
-        username: environment.user,
-        password: environment.importedPassword || undefined,
-        readyTimeout: 8000,
-        tryKeyboard: Boolean(environment.importedPassword),
-        keepaliveInterval: 1000,
+    // 复用连接执行命令
+    conn.exec(command, (error, channel) => {
+      if (error || !channel) {
+        // 执行失败可能是连接问题，清理缓存，下次重试
+        const cacheKey = getPythonIntelCacheKey(environment);
+        cleanupSession(session);
+        pythonIntelCache.delete(cacheKey);
+        finish(error ?? new Error("failed to start remote python intel command"));
+        return;
+      }
+      stream = channel;
+      session.stream = channel; // 保存引用
+      session.lastActiveAt = Date.now(); // 更新活跃时间
+      
+      channel.on("data", (chunk: Buffer) => {
+        buffer += chunk.toString("utf8");
+        handleBuffer();
       });
+      channel.stderr.on("data", (chunk: Buffer) => {
+        const message = chunk.toString("utf8").trim();
+        if (message) {
+          finish(new Error(message));
+        }
+      });
+      channel.on("close", () => {
+        if (!settled) {
+          finish(new Error("remote python intel stream closed before responding"));
+        }
+      });
+      channel.on("error", (streamError: Error) => {
+        finish(streamError);
+      });
+      channel.write(`${JSON.stringify({ id: 1, payload })}\n`);
+    });
   });
 }
 

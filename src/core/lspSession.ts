@@ -407,12 +407,40 @@ export class RemoteLspSession {
   }
 
   private attachStreamHandlers(stream: ClientChannel): void {
+    let recentStderr = "";
+
     stream.on("data", (chunk: Buffer) => {
       this.recvBuffer = Buffer.concat([this.recvBuffer, chunk]);
       this.drainMessages();
     });
     stream.stderr.on("data", (chunk: Buffer) => {
-      this.status.lastError = chunk.toString("utf8");
+      const message = chunk.toString("utf8");
+      recentStderr = `${recentStderr}${message}`.slice(-4000);
+      this.status.lastError = message.trim() || this.status.lastError;
+      perfLog("lsp.stream.stderr", {
+        environmentId: this.environment.id,
+        hostAlias: this.environment.hostAlias,
+        workspacePath: this.status.workspacePath,
+        message: message.trim(),
+      });
+    });
+    stream.on("exit", (code: number | null, signal: string | null) => {
+      const exitSummary = [
+        "remote LSP process exited",
+        typeof code === "number" ? `code=${code}` : null,
+        signal ? `signal=${signal}` : null,
+      ]
+        .filter(Boolean)
+        .join(" ");
+      this.status.lastError = recentStderr.trim() || exitSummary;
+      perfLog("lsp.stream.exit", {
+        environmentId: this.environment.id,
+        hostAlias: this.environment.hostAlias,
+        workspacePath: this.status.workspacePath,
+        code,
+        signal,
+        stderrTail: recentStderr.trim(),
+      });
     });
     stream.on("close", () => {
       for (const pending of this.pending.values()) {
@@ -423,8 +451,10 @@ export class RemoteLspSession {
         environmentId: this.environment.id,
         hostAlias: this.environment.hostAlias,
         workspacePath: this.status.workspacePath,
+        lastError: this.status.lastError,
+        stderrTail: recentStderr.trim(),
       });
-      this.resetRuntimeState("remote LSP stream closed");
+      this.resetRuntimeState(recentStderr.trim() || "remote LSP stream closed");
     });
   }
 

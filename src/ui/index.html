@@ -1,4 +1,4 @@
-<!doctype html>
+﻿<!doctype html>
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
@@ -40,7 +40,7 @@
       }
 
       .shell {
-        width: min(95vw, 1920px);
+        width: min(98vw, 1920px);
         max-width: none;
         margin: 0 auto;
         padding: 16px 8px 24px;
@@ -89,7 +89,7 @@
 
       .workspace-grid {
         display: grid;
-        gap: 0;
+        gap: 2px;
         grid-template-columns: minmax(200px, var(--explorer-width)) 28px minmax(0, 1fr);
         align-items: stretch;
         min-height: 0;
@@ -118,25 +118,20 @@
       .resize-handle {
         position: relative;
         z-index: 1;
-        width: 18px;
-        height: 18px;
+        width: 10px;
+        height: 360px;
         padding: 0;
-        border-radius: 999px;
-        border: 1px solid rgba(20, 95, 85, 0.22);
-        background: rgba(255, 252, 247, 0.96);
-        box-shadow: 0 10px 22px rgba(48, 35, 18, 0.12);
+        border-radius: 0px;
+        background: rgb(200, 210, 230);
         cursor: col-resize;
         touch-action: none;
+        transition: all 0.1s ease;
       }
 
-      .resize-handle::before {
-        content: "";
-        position: absolute;
-        inset: 5px;
-        border-radius: 999px;
-        background: rgba(20, 95, 85, 0.16);
+      .resize-handle:hover {
+        background: rgb(215, 225, 240);
+        box-shadow: 0 0 1px rgba(190, 210, 230, 0.25);
       }
-
       .workspace-grid.resizing,
       .workspace-grid.resizing * {
         cursor: col-resize !important;
@@ -908,111 +903,169 @@
       }
 
       .terminal-panel {
-        position: absolute;
-        left: 12px;
-        right: 30px;
-        bottom: var(--terminal-bottom);
-        grid-template-rows: minmax(0, 1fr) auto;
-        gap: 8px;
-        height: var(--terminal-height);
-        min-height: var(--terminal-height);
-        max-height: var(--terminal-height);
-        padding: 10px;
-        border: 1px solid var(--line);
-        border-radius: 16px;
-        background: rgba(255, 252, 247, 0.96);
-        box-shadow: 0 20px 36px rgba(24, 20, 14, 0.18);
-        overflow: hidden;
-      }
+                                position: absolute;
+                                left: 12px;
+                                                                right: 30px;
+                                bottom: var(--terminal-bottom);
+                          display: none;
+                          flex-direction: column;
+                          gap: 2px;
+                          height: var(--terminal-height);
+                          min-height: var(--terminal-height);
+                          max-height: var(--terminal-height);
+                          padding: 4px;
+                          border: 1px solid var(--line);
+                          border-radius: 16px;
+                          background: rgba(255, 252, 247, 0.96);
+                          box-shadow: 0 20px 36px rgba(24, 20, 14, 0.18);
+                          overflow: hidden;
+                        }
 
-      .terminal-controls {
-        position: fixed;
-        right: 4px;
-        bottom: var(--terminal-bottom);
-        width: 55px;
-        height: var(--terminal-height);
-        min-height: var(--terminal-height);
-        max-height: var(--terminal-height);
-        display: none;
-        grid-template-rows: auto minmax(0, 1fr);
-        gap: 6px;
-        padding-right: 0;
-        z-index: 12;
-      }
+                  .terminal-panel.visible {
+                    display: flex;
+                  }
 
-      .terminal-panel.visible {
-        display: grid;
-      }
+            .terminal-toolbar {
+                                                  display: flex;
+                                                  align-items: center;
+                                                  gap: 8px;
+                                                  flex-shrink: 0;
+                                                  margin: 0;
+                                                  /* outline: 1px dashed red; */
+                                                }
 
-      .terminal-controls.visible {
-        display: grid;
-      }
+                                                .terminal-toolbar + .terminal-output {
+                                                  margin-top: 0;
+                                                }
 
-      .terminal-controls button {
-        width: 100%;
-        padding: 1px 1px;
-        font-size: 13px;
-      }
+            .terminal-toolbar button {
+              padding: 8px 12px;
+              font-size: 12px;
+              background: rgba(255, 252, 247, 0.96);
+              border: 1px solid var(--line);
+              border-radius: 8px;
+              color: #1c1b18;
+              font-weight: 500;
+            }
 
-      .terminal-tab-panel {
-        min-height: 0;
-        border: 0;
-        border-radius: 0;
-        background: transparent;
-        padding: 0;
-        overflow: auto;
-      }
+            .terminal-tab-list {
+              flex: 1;
+              display: flex;
+              gap: 4px;
+              overflow-x: auto;
+              overflow-y: hidden;
+              min-width: 0;
+            }
 
-      .terminal-tabs {
-        display: grid;
-        gap: 6px;
-        overflow: auto;
-        min-width: 0;
-      }
+            .terminal-tabs {
+              display: flex;
+              gap: 4px;
+              flex-shrink: 0;
+            }
 
-      .terminal-tab {
-        display: inline-flex;
-        align-items: center;
-        gap: 8px;
-        justify-content: center;
-        padding: 5px 4px;
-        border: 1px solid var(--line);
-        border-radius: 9px;
-        background: rgba(255, 252, 247, 0.96);
-        cursor: pointer;
-        font-size: 11px;
-        color: var(--text);
-      }
+            .terminal-tabs .terminal-tab {
+              padding: 4px 10px;
+              border: 1px solid var(--line);
+              border-radius: 8px;
+              background: rgba(255, 252, 247, 0.96);
+              cursor: pointer;
+              font-size: 11px;
+              color: #1c1b18;
+              font-weight: 500;
+              white-space: nowrap;
+            }
 
-      .terminal-tab.active {
-        border-color: rgba(20, 95, 85, 0.35);
-        background: rgba(20, 95, 85, 0.1);
-      }
+            .terminal-tabs .terminal-tab.active {
+              border-color: rgba(20, 95, 85, 0.5);
+              background: rgba(20, 95, 85, 0.25);
+            }
 
-      .terminal-output {
-        margin: 0;
-        padding: 10px 12px;
-        overflow: auto;
-        border-radius: 12px;
-        background: #1b1d21;
-        color: #d6deeb;
-        min-height: 0;
-        height: 100%;
-        max-height: 100%;
-        font: 12px/1.45 Consolas, "Cascadia Mono", monospace;
-        white-space: pre-wrap;
-      }
+            .terminal-controls {
+              position: fixed;
+              right: 4px;
+              bottom: var(--terminal-bottom);
+              width: 60px;
+              display: none;
+              flex-direction: column;
+              align-items: center;
+              gap: 4px;
+              z-index: 12;
+            }
+
+            .terminal-controls.visible {
+              display: flex;
+            }
+
+            .terminal-controls button {
+              width: 100%;
+              padding: 4px 2px;
+              font-size: 12px;
+              background: rgba(255, 252, 247, 0.96);
+              border: 1px solid var(--line);
+              border-radius: 8px;
+              color: #1c1b18;
+              font-weight: 500;
+            }
+
+            .terminal-tab-panel {
+              display: flex;
+              flex-direction: column;
+              gap: 4px;
+              overflow: hidden;
+              max-height: 100px;
+            }
+
+            .terminal-tab {
+              display: inline-flex;
+              align-items: center;
+              justify-content: center;
+              padding: 4px 2px;
+              border: 1px solid var(--line);
+              border-radius: 8px;
+              background: rgba(255, 252, 247, 0.96);
+              cursor: pointer;
+              font-size: 11px;
+              color: #1c1b18;
+              font-weight: 500;
+            }
+
+            .terminal-tab.active {
+              border-color: rgba(20, 95, 85, 0.5);
+              background: rgba(20, 95, 85, 0.25);
+            }
+
+            .terminal-panel.visible {
+                                      display: flex;
+                                    }
+
+                        .terminal-output {
+                                                                                                  margin: 0;
+                                                                                                  padding: 6px 6px;
+                                                                                                  overflow: auto;
+                                                                                                  border-radius: 12px;
+                                                                                                  background: #1b1d21;
+                                                                                                  color: #d6deeb;
+                                                                                                  min-height: 0;
+                                                                                                  flex: 1;
+                                                                                                  font: 12px/1.45 Consolas, "Cascadia Mono", monospace;
+                                                                                                  white-space: pre-wrap;
+                                                                                                  margin-top: 0;
+                                                                                                  /* outline: 1px dashed lime; */
+                                                                                                }
 
       .terminal-cwd {
         display: none;
       }
 
       .terminal-form {
-        display: flex;
-        align-items: center;
-        gap: 8px;
-        min-height: 36px;
-      }
+                          display: flex;
+                          align-items: center;
+                          gap: 8px;
+                          min-height: 36px;
+                          margin: 0;
+                          margin-top: 0;
+                          /* outline: 1px dashed blue; */
+                        }
 
       .terminal-input {
         flex: 1 1 auto;
@@ -1071,7 +1124,230 @@
         font: 14px/1.5 Consolas, "Cascadia Mono", monospace;
       }
     </style>
-  </head>
+  
+
+    <!-- Particle System -->
+    <style>
+      #particle-canvas {
+        position: fixed;
+        top: 0;
+        left: 0;
+        width: 100%;
+        height: 100%;
+        pointer-events: none;
+        z-index: 0;
+      }
+      
+      body {
+        background: linear-gradient(180deg, #080810 0%, #0a0d14 50%, #080810 100%) !important;
+      }
+    </style>
+
+    <canvas id="particle-canvas"></canvas>
+
+    <script>
+    (function() {
+      const canvas = document.getElementById('particle-canvas');
+      const ctx = canvas.getContext('2d');
+      
+      let particles = [];
+      const PARTICLE_COUNT = 80;
+      
+      function resize() {
+        canvas.width = window.innerWidth;
+        canvas.height = window.innerHeight;
+      }
+      
+      function randomRange(min, max) {
+        return Math.random() * (max - min) + min;
+      }
+      
+      function createParticle() {
+        const colors = [
+          {r: 0, g: 200, b: 255},
+          {r: 0, g: 255, b: 180},
+          {r: 180, g: 100, b: 255},
+          {r: 255, g: 255, b: 255}
+        ];
+        const c = colors[Math.floor(Math.random() * colors.length)];
+        
+        return {
+          x: Math.random() * canvas.width,
+          y: Math.random() * canvas.height,
+          size: Math.random() * 1.5 + 0.3,
+          speedX: randomRange(-0.08, 0.08),
+          speedY: randomRange(-0.05, 0.05),
+          opacity: Math.random() * 0.4 + 0.1,
+          color: c,
+          twinkleSpeed: randomRange(0.003, 0.012),
+          twinklePhase: Math.random() * Math.PI * 2
+        };
+      }
+      
+      function init() {
+        particles = [];
+        for (let i = 0; i < PARTICLE_COUNT; i++) {
+          particles.push(createParticle());
+        }
+      }
+      
+      function update() {
+        particles.forEach(p => {
+          p.x += p.speedX;
+          p.y += p.speedY;
+          p.twinklePhase += p.twinkleSpeed;
+          
+          if (p.x < 0) p.x = canvas.width;
+          if (p.x > canvas.width) p.x = 0;
+          if (p.y < 0) p.y = canvas.height;
+          if (p.y > canvas.height) p.y = 0;
+        });
+      }
+      
+      function draw() {
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        
+        particles.forEach(p => {
+          const twinkle = (Math.sin(p.twinklePhase) + 1) / 2;
+          const alpha = p.opacity * (0.4 + twinkle * 0.6);
+          
+          const glow = ctx.createRadialGradient(p.x, p.y, 0, p.x, p.y, p.size * 4);
+          glow.addColorStop(0, `rgba(${p.color.r}, ${p.color.g}, ${p.color.b}, ${alpha * 0.8})`);
+          glow.addColorStop(0.4, `rgba(${p.color.r}, ${p.color.g}, ${p.color.b}, ${alpha * 0.3})`);
+          glow.addColorStop(1, `rgba(${p.color.r}, ${p.color.g}, ${p.color.b}, 0)`);
+          
+          ctx.beginPath();
+          ctx.arc(p.x, p.y, p.size * 4, 0, Math.PI * 2);
+          ctx.fillStyle = glow;
+          ctx.fill();
+          
+          ctx.beginPath();
+          ctx.arc(p.x, p.y, p.size, 0, Math.PI * 2);
+          ctx.fillStyle = `rgba(${p.color.r}, ${p.color.g}, ${p.color.b}, ${alpha})`;
+          ctx.fill();
+        });
+        
+        ctx.lineWidth = 0.2;
+        for (let i = 0; i < particles.length; i++) {
+          for (let j = i + 1; j < particles.length; j++) {
+            const p1 = particles[i];
+            const p2 = particles[j];
+            const dx = p1.x - p2.x;
+            const dy = p1.y - p2.y;
+            const dist = Math.sqrt(dx * dx + dy * dy);
+            
+            if (dist < 60) {
+              const t1 = (Math.sin(p1.twinklePhase) + 1) / 2;
+              const t2 = (Math.sin(p2.twinklePhase) + 1) / 2;
+              const lineAlpha = (1 - dist / 60) * 0.06 * ((t1 + t2) / 2);
+              
+              ctx.beginPath();
+              ctx.moveTo(p1.x, p1.y);
+              ctx.lineTo(p2.x, p2.y);
+              ctx.strokeStyle = `rgba(${p1.color.r}, ${p1.color.g}, ${p1.color.b}, ${lineAlpha})`;
+              ctx.stroke();
+            }
+          }
+        }
+      }
+      
+      function animate() {
+        update();
+        draw();
+        requestAnimationFrame(animate);
+      }
+      
+      resize();
+      init();
+      animate();
+      
+      window.addEventListener('resize', resize);
+      
+      // Edge particles
+      function createEdgeParticle() {
+        const edge = document.createElement('div');
+        edge.style.cssText = `
+          position: fixed;
+          width: 3px;
+          height: 3px;
+          border-radius: 50%;
+          pointer-events: none;
+          z-index: 100;
+          opacity: 0;
+          box-shadow: 0 0 6px currentColor, 0 0 12px currentColor;
+        `;
+        
+        const colors = ['#00c8ff', '#00ffb4', '#b064ff', '#ffffff'];
+        edge.style.color = colors[Math.floor(Math.random() * colors.length)];
+        
+        const side = Math.floor(Math.random() * 4);
+        const duration = 2000 + Math.random() * 1500;
+        const delay = Math.random() * 3;
+        
+        let startX, startY, endX, endY;
+        
+        switch(side) {
+          case 0:
+            startX = Math.random() * window.innerWidth;
+            startY = -10;
+            endX = startX + (Math.random() - 0.5) * 100;
+            endY = window.innerHeight + 10;
+            break;
+          case 1:
+            startX = window.innerWidth + 10;
+            startY = Math.random() * window.innerHeight;
+            endX = -10;
+            endY = startY + (Math.random() - 0.5) * 100;
+            break;
+          case 2:
+            startX = Math.random() * window.innerWidth;
+            startY = window.innerHeight + 10;
+            endX = startX + (Math.random() - 0.5) * 100;
+            endY = -10;
+            break;
+          case 3:
+            startX = -10;
+            startY = Math.random() * window.innerHeight;
+            endX = window.innerWidth + 10;
+            endY = startY + (Math.random() - 0.5) * 100;
+            break;
+        }
+        
+        edge.style.left = startX + 'px';
+        edge.style.top = startY + 'px';
+        
+        document.body.appendChild(edge);
+        
+        edge.animate([
+          { left: startX + 'px', top: startY + 'px', opacity: 0, transform: 'scale(0.5)' },
+          { left: startX + 'px', top: startY + 'px', opacity: 0.9, transform: 'scale(1.2)' },
+          { left: endX + 'px', top: endY + 'px', opacity: 0.3, transform: 'scale(0.8)' },
+          { left: endX + 'px', top: endY + 'px', opacity: 0, transform: 'scale(0.2)' }
+        ], {
+          duration: duration,
+          delay: delay * 1000,
+          easing: 'ease-out',
+          iterations: Infinity
+        });
+      }
+      
+      for (let i = 0; i < 25; i++) {
+        setTimeout(() => createEdgeParticle(), i * 150);
+      }
+      
+      window.addEventListener('resize', () => {
+        const existing = document.querySelectorAll('div[style*="position: fixed"][style*="border-radius: 50%"]');
+        existing.forEach(el => {
+          if (el.id !== 'particle-canvas') el.remove();
+        });
+        for (let i = 0; i < 25; i++) {
+          setTimeout(() => createEdgeParticle(), i * 150);
+        }
+      });
+      
+    })();
+    </script>
+</head>
   <body>
     <main class="shell">
       <section class="hero">
@@ -1144,13 +1420,19 @@
                 </div>
 
                 <div id="terminalPanel" class="terminal-panel">
-                  <div id="terminalCwd" class="terminal-cwd">No terminal selected.</div>
-                  <pre id="terminalOutput" class="terminal-output">(no terminal output)</pre>
-                  <div class="terminal-form">
-                    <input id="terminalInput" class="terminal-input" type="text" placeholder="Enter a remote shell command" />
-                    <button id="terminalRunButton" style="font-size:10px;">Run</button>
-                  </div>
-                </div>
+                                  <div class="terminal-toolbar">
+                                    <button id="newTerminalButton" class="secondary">New</button>
+                                    <div class="terminal-tab-list">
+                                      <div id="terminalTabs" class="terminal-tabs"></div>
+                                    </div>
+                                  </div>
+                                  <div id="terminalCwd" class="terminal-cwd">No terminal selected.</div>
+                                  <pre id="terminalOutput" class="terminal-output">(no terminal output)</pre>
+                                  <div class="terminal-form">
+                                    <input id="terminalInput" class="terminal-input" type="text" placeholder="Enter a remote shell command" />
+                                    <button id="terminalRunButton" style="font-size:10px;">Run</button>
+                                  </div>
+                                </div>
                 <div id="diagnosticsPanel" class="diagnostics-panel" style="display:none"></div>
                 <pre id="output">Ready. Import environments to begin.</pre>
               </div>
@@ -1158,15 +1440,9 @@
           </div>
         </div>
       </section>
-    </main>
-    <div id="terminalControls" class="terminal-controls">
-      <button id="newTerminalButton" class="secondary">New</button>
-      <div class="terminal-tab-panel">
-        <div id="terminalTabs" class="terminal-tabs"></div>
-      </div>
-    </div>
+          </main>
 
-    <script>
+          <script>
       const state = {
         environments: [],
         selectedId: null,
@@ -1192,6 +1468,8 @@
         lastIntelBackend: null,
         lspStatusPoller: null,
         lspRecoveryInFlight: false,
+        lspAutoRecoveryDisabled: false,
+        lspRecoveryAttempts: [],
         conflictState: null,
         envSearchQuery: "",
         envProbeStatus: new Map(),
@@ -1231,13 +1509,13 @@
       const refreshStatusesButton = document.getElementById("refreshStatusesButton");
       const editorContainer = document.getElementById("editor");
       const terminalPanel = document.getElementById("terminalPanel");
-      const terminalControls = document.getElementById("terminalControls");
-      const terminalTabs = document.getElementById("terminalTabs");
-      const terminalCwd = document.getElementById("terminalCwd");
-      const terminalOutput = document.getElementById("terminalOutput");
-      const terminalInput = document.getElementById("terminalInput");
-      const terminalRunButton = document.getElementById("terminalRunButton");
-      const newTerminalButton = document.getElementById("newTerminalButton");
+            const terminalControls = document.getElementById("terminalControls");
+            const terminalTabs = document.getElementById("terminalTabs");
+            const terminalCwd = document.getElementById("terminalCwd");
+            const terminalOutput = document.getElementById("terminalOutput");
+            const terminalInput = document.getElementById("terminalInput");
+            const terminalRunButton = document.getElementById("terminalRunButton");
+            const newTerminalButton = document.getElementById("newTerminalButton");
       const workspaceResizeHandle = document.getElementById("workspaceResizeHandle");
             let monacoAmdRequire = null;
 
@@ -1455,26 +1733,26 @@
 
       function renderTerminalPanel() {
         const visible = state.terminalsVisible && !!state.selectedId;
-        terminalPanel.classList.toggle("visible", visible);
-        terminalControls?.classList.toggle("visible", visible);
-        toggleTerminalsButton.textContent = visible ? "Hide Terminals" : "Terminals";
-        if (!visible) {
-          return;
-        }
-        const terminals = getTerminalSessions();
-        const active = getActiveTerminal();
-        terminalTabs.innerHTML = "";
-        for (const terminal of terminals) {
-          const button = document.createElement("button");
-          button.type = "button";
-          button.className = `terminal-tab ${terminal.id === active?.id ? "active" : ""}`.trim();
-          button.textContent = terminal.label;
-          button.onclick = () => {
-            state.activeTerminalByEnv.set(state.selectedId, terminal.id);
-            renderTerminalPanel();
-          };
-          terminalTabs.appendChild(button);
-        }
+                terminalPanel.classList.toggle("visible", visible);
+                terminalControls?.classList.toggle("visible", visible);
+                toggleTerminalsButton.textContent = visible ? "Hide Terminals" : "Terminals";
+                if (!visible) {
+                  return;
+                }
+                const terminals = getTerminalSessions();
+                const active = getActiveTerminal();
+                terminalTabs.innerHTML = "";
+                for (const terminal of terminals) {
+                  const button = document.createElement("button");
+                  button.type = "button";
+                  button.className = `terminal-tab ${terminal.id === active?.id ? "active" : ""}`.trim();
+                  button.textContent = terminal.label;
+                  button.onclick = () => {
+                    state.activeTerminalByEnv.set(state.selectedId, terminal.id);
+                    renderTerminalPanel();
+                  };
+                  terminalTabs.appendChild(button);
+                }
         if (terminalCwd) {
           terminalCwd.textContent = active ? `cwd: ${active.cwd}` : "No terminal selected.";
         }
@@ -1500,7 +1778,8 @@
           id: `${Date.now()}-${Math.random().toString(16).slice(2, 8)}`,
           label: `Term ${terminals.length + 1}`,
           cwd: state.currentPath || env?.defaultWorkspacePath || "/",
-          output: [`Connected to ${env?.hostAlias || "environment"}.`],
+          output: [`Terminal ready for ${env?.hostAlias || "environment"}.`],
+          connected: false,
           running: false,
         };
         state.terminalsByEnv.set(state.selectedId, [terminal]);
@@ -1518,7 +1797,8 @@
           id: `${Date.now()}-${Math.random().toString(16).slice(2, 8)}`,
           label: `Term ${terminals.length + 1}`,
           cwd: state.currentPath || env?.defaultWorkspacePath || "/",
-          output: [`Connected to ${env?.hostAlias || "environment"}.`],
+          output: [`Terminal ready for ${env?.hostAlias || "environment"}.`],
+          connected: false,
           running: false,
         };
         terminals.push(terminal);
@@ -1565,6 +1845,7 @@
             command,
             cwd: terminal.cwd,
           });
+          terminal.connected = true;
           terminal.cwd = result.cwd || terminal.cwd;
           terminal.output.push(result.output || "(empty)");
           if (typeof result.exitCode === "number" && result.exitCode !== 0) {
@@ -1573,8 +1854,11 @@
           if (result.mutates) {
             await refreshExplorerAfterTerminalCommand(result.refreshDirectories || []);
           }
+          renderEnvironments();
         } catch (error) {
+          terminal.connected = false;
           terminal.output.push(String(error));
+          renderEnvironments();
         } finally {
           terminal.running = false;
           renderTerminalPanel();
@@ -1652,8 +1936,29 @@
         return `${days}d ago`;
       }
 
+      function hasConnectedTerminal(envId) {
+        return getTerminalSessions(envId).some((terminal) => terminal.connected);
+      }
+
+      function isEnvironmentCurrentlyConnected(envId) {
+        if (!envId) {
+          return false;
+        }
+        if (state.selectedId === envId && state.currentLspStatus?.connected) {
+          return true;
+        }
+        return hasConnectedTerminal(envId);
+      }
+
       function getProbePresentation(envId) {
         const probe = state.envProbeStatus.get(envId);
+        if (isEnvironmentCurrentlyConnected(envId)) {
+          return {
+            label: "status: connected",
+            className: "status-badge online",
+            detail: "active session connected",
+          };
+        }
         if (!probe) {
           return {
             label: "status: unchecked",
@@ -1670,13 +1975,13 @@
         }
         if (probe.state === "online") {
           return {
-            label: "status: online",
+            label: "status: probe ok",
             className: "status-badge online",
             detail: `ssh ok ${formatProbeAge(probe.checkedAt)}`,
           };
         }
         return {
-          label: "status: offline",
+          label: "status: probe failed",
           className: "status-badge offline",
           detail: probe.message || `last failed ${formatProbeAge(probe.checkedAt)}`,
         };
@@ -1732,6 +2037,7 @@
             message: probe?.ssh?.message || probe?.tcp?.message || "",
             payload: probe,
           });
+          renderEnvironments();
           if (!options.quiet) {
             log("Probe result", probe);
           }
@@ -1742,6 +2048,7 @@
             checkedAt: new Date().toISOString(),
             message: String(error),
           });
+          renderEnvironments();
           if (!options.quiet) {
             log("Probe failed", { hostAlias: env.hostAlias, message: String(error) });
           }
@@ -2342,9 +2649,23 @@
       }
 
       async function autoRecoverLsp() {
-        if (!state.selectedId || state.lspRecoveryInFlight) {
+        if (!state.selectedId || state.lspRecoveryInFlight || state.lspAutoRecoveryDisabled) {
           return;
         }
+        const now = Date.now();
+        state.lspRecoveryAttempts = state.lspRecoveryAttempts.filter((ts) => now - ts < 60000);
+        if (state.lspRecoveryAttempts.length >= 3) {
+          state.lspAutoRecoveryDisabled = true;
+          log("Stopped automatic LSP recovery after repeated disconnects", {
+            attempts_in_window: state.lspRecoveryAttempts.length,
+            window_ms: 60000,
+          });
+          if (state.appStatus) {
+            renderStatusPills(state.appStatus);
+          }
+          return;
+        }
+        state.lspRecoveryAttempts.push(now);
         state.lspRecoveryInFlight = true;
         if (state.appStatus) {
           renderStatusPills(state.appStatus);
@@ -2371,6 +2692,10 @@
         } catch (error) {
           log("Automatic LSP recovery failed", { message: String(error) });
         } finally {
+          if (state.currentLspStatus?.connected && state.currentLspStatus?.initialized) {
+            state.lspRecoveryAttempts = [];
+            state.lspAutoRecoveryDisabled = false;
+          }
           state.lspRecoveryInFlight = false;
           if (state.appStatus) {
             renderStatusPills(state.appStatus);
@@ -3287,10 +3612,18 @@
 
       async function bootstrapLsp(options = {}) {
         if (!state.selectedId) return;
+        const workspacePath = state.currentFilePath ? state.workspaceRoots.get(state.currentFilePath) : "";
+        if (!options.recovery) {
+          state.lspAutoRecoveryDisabled = false;
+          state.lspRecoveryAttempts = [];
+        }
         if (!options.quiet) {
           log(options.recovery ? "Recovering remote Python language service..." : "Starting remote Python language service...");
         }
-        const payload = await postJson(`/api/environments/${encodeURIComponent(state.selectedId)}/lsp/bootstrap`, {});
+        const payload = await postJson(`/api/environments/${encodeURIComponent(state.selectedId)}/lsp/bootstrap`, {
+          path: state.currentFilePath || "",
+          workspacePath: workspacePath || "",
+        });
         state.currentLspStatus = payload.status || null;
         if (state.currentLspStatus?.initialized) {
           state.lastIntelBackend = state.lastIntelBackend || "pyright";
@@ -3298,6 +3631,7 @@
         if (state.appStatus) {
           renderStatusPills(state.appStatus);
         }
+        renderEnvironments();
         if (!options.quiet) {
           log("LSP ready", payload);
         }
@@ -3837,13 +4171,34 @@
       }
 
       document.getElementById("importButton").onclick = async () => {
-        log("Importing SSH config...");
-        const result = await postJson("/api/import", {});
-        state.environments = result.environments;
-        state.preferredEnvironmentId = window.localStorage.getItem(LAST_ENV_STORAGE_KEY);
-        renderEnvironments();
-        log("Imported environments", result);
-      };
+              log("Importing SSH config...");
+              const result = await postJson("/api/import", {});
+              const oldSelectedId = state.selectedId;
+              state.environments = result.environments;
+              state.preferredEnvironmentId = window.localStorage.getItem(LAST_ENV_STORAGE_KEY);
+
+              // import后，如果当前选中的环境ID变了（可能因为ID生成逻辑变化），
+              // 尝试用host+port匹配到新的环境ID
+              if (oldSelectedId && !state.environments.find(e => e.id === oldSelectedId)) {
+                const oldParts = oldSelectedId.split("::");
+                const oldHostAlias = oldParts[1] || oldParts[0];
+                const matchedEnv = state.environments.find(e => {
+                  const envHostAlias = e.hostAlias || e.id.split("::")[1];
+                  return envHostAlias === oldHostAlias;
+                });
+                if (matchedEnv) {
+                  state.selectedId = matchedEnv.id;
+                  state.pendingSwitchEnvId = matchedEnv.id;
+                  log("Environment ID changed, auto-selecting:", matchedEnv.id);
+                } else {
+                  state.selectedId = null;
+                  log("Environment no longer exists after import");
+                }
+              }
+
+              renderEnvironments();
+              log("Imported environments", result);
+            };
 
       refreshStatusesButton.onclick = async (event) => {
         const scope = event.shiftKey ? "all" : "recent";
@@ -3888,9 +4243,9 @@
         renderTerminalPanel();
       };
       newTerminalButton.onclick = () => {
-        addTerminalForCurrentEnvironment();
-      };
-      terminalRunButton.onclick = () => {
+                    addTerminalForCurrentEnvironment();
+                  };
+                  terminalRunButton.onclick = () => {
         void runActiveTerminalCommand();
       };
       terminalInput.addEventListener("keydown", (event) => {

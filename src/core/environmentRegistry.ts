@@ -5,7 +5,8 @@ import { EnvironmentRecord, ImportedSshProfile } from "./types";
 export const DEFAULT_REGISTRY_PATH = join(process.cwd(), ".local", "environments.json");
 
 function makeEnvironmentId(profile: ImportedSshProfile): string {
-  return `${profile.sourceConfigPath}::${profile.hostAlias}::${profile.startDir ?? ""}`;
+  // IDç”± sourceConfigPath + Host å”¯ä¸€ç¡®å®š
+  return `${profile.sourceConfigPath}::${profile.hostAlias}`;
 }
 
 function labelForProfile(profile: ImportedSshProfile): string {
@@ -59,6 +60,19 @@ export function mergeImportedProfiles(
 ): EnvironmentRecord[] {
   const merged = new Map<string, EnvironmentRecord>();
 
+  // å…ˆæ£€æŸ¥å¯¼å…¥çš„é…ç½®ä¸­æ˜¯å¦æœ‰é‡å¤çš„Host
+  const seenHosts = new Set<string>();
+  for (const profile of imported) {
+    const key = `${profile.sourceConfigPath}::${profile.hostAlias}`;
+    if (seenHosts.has(key)) {
+      throw new Error(
+        `Duplicate Host "${profile.hostAlias}" found in ${profile.sourceConfigPath}. ` +
+        `Each Host must be unique within a config file.`,
+      );
+    }
+    seenHosts.add(key);
+  }
+
   for (const record of current) {
     merged.set(record.id, record);
   }
@@ -66,17 +80,24 @@ export function mergeImportedProfiles(
   for (const profile of imported) {
     const next = toEnvironmentRecord(profile);
     const existing = merged.get(next.id);
-    merged.set(next.id, {
-      ...existing,
-      ...next,
-      lastUsedAt: existing?.lastUsedAt,
-      preferredPythonPath: existing?.preferredPythonPath,
-      credentialRef: next.credentialRef ?? existing?.credentialRef,
-      hasSecret: next.hasSecret || existing?.hasSecret,
-    });
+    if (existing) {
+      // å·²å­˜åœ¨ï¼Œæ›´æ–°éƒ¨åˆ†å­—æ®µä½†ä¿ç•™ç”¨æˆ·è®¾ç½®çš„workspaceè·¯å¾„
+      merged.set(next.id, {
+        ...existing,
+        ...next,
+        lastUsedAt: existing.lastUsedAt,
+        preferredPythonPath: existing.preferredPythonPath,
+        credentialRef: next.credentialRef ?? existing.credentialRef,
+        hasSecret: next.hasSecret || existing.hasSecret,
+        // ä¿ç•™åŸæœ‰çš„defaultWorkspacePathï¼Œé™¤éæ–°é…ç½®æ˜ç¡®æŒ‡å®šäº†ä¸åŒè·¯å¾„
+        defaultWorkspacePath: next.defaultWorkspacePath || existing.defaultWorkspacePath,
+      });
+    } else {
+      merged.set(next.id, next);
+    }
   }
 
-  return [...merged.values()].sort((a, b) => a.label.localeCompare(b.label));
+  return Array.from(merged.values()).sort((a, b) => a.label.localeCompare(b.label));
 }
 
 export function markEnvironmentUsed(
@@ -101,7 +122,7 @@ export function stripImportedPasswords(records: EnvironmentRecord[]): Environmen
   }));
 }
 
-// Ìí¼ÓĞÂµÄº¯Êı£ºÑéÖ¤»·¾³¼ÇÂ¼µÄÓĞĞ§ĞÔ
+// ï¿½ï¿½ï¿½ï¿½ï¿½ÂµÄºï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½Ö¤ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½Â¼ï¿½ï¿½ï¿½ï¿½Ğ§ï¿½ï¿½
 export function isValidEnvironmentRecord(record: EnvironmentRecord): boolean {
   return Boolean(
     record &&
@@ -119,12 +140,12 @@ export function isValidEnvironmentRecord(record: EnvironmentRecord): boolean {
   );
 }
 
-// Ìí¼ÓĞÂµÄº¯Êı£º¹ıÂË³öÓĞĞ§µÄ»·¾³¼ÇÂ¼
+// ï¿½ï¿½ï¿½ï¿½ï¿½ÂµÄºï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½Ë³ï¿½ï¿½ï¿½Ğ§ï¿½Ä»ï¿½ï¿½ï¿½ï¿½ï¿½Â¼
 export function filterValidEnvironments(records: EnvironmentRecord[]): EnvironmentRecord[] {
   return records.filter(isValidEnvironmentRecord);
 }
 
-// Ìí¼ÓĞÂµÄº¯Êı£º¸ù¾İID²éÕÒ»·¾³
+// ï¿½ï¿½ï¿½ï¿½ï¿½ÂµÄºï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½IDï¿½ï¿½ï¿½Ò»ï¿½ï¿½ï¿½
 export function findEnvironmentById(
   records: EnvironmentRecord[],
   id: string,
@@ -132,7 +153,7 @@ export function findEnvironmentById(
   return records.find((item) => item.id === id);
 }
 
-// Ìí¼ÓĞÂµÄº¯Êı£ºÉ¾³ıÖ¸¶¨IDµÄ»·¾³
+// ï¿½ï¿½ï¿½ï¿½ï¿½ÂµÄºï¿½ï¿½ï¿½ï¿½ï¿½É¾ï¿½ï¿½Ö¸ï¿½ï¿½IDï¿½Ä»ï¿½ï¿½ï¿½
 export function removeEnvironment(
   records: EnvironmentRecord[],
   envId: string,
@@ -140,12 +161,12 @@ export function removeEnvironment(
   return records.filter((item) => item.id !== envId);
 }
 
-// Ìí¼ÓĞÂµÄº¯Êı£ºÇå¿ÕËùÓĞ»·¾³
+// ï¿½ï¿½ï¿½ï¿½ï¿½ÂµÄºï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½Ğ»ï¿½ï¿½ï¿½
 export function clearAllEnvironments(): EnvironmentRecord[] {
   return [];
 }
 
-// Ìí¼ÓĞÂµÄº¯Êı£º»ñÈ¡×î½üÊ¹ÓÃµÄ»·¾³
+// ï¿½ï¿½ï¿½ï¿½ï¿½ÂµÄºï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½È¡ï¿½ï¿½ï¿½Ê¹ï¿½ÃµÄ»ï¿½ï¿½ï¿½
 export function getRecentEnvironments(
   records: EnvironmentRecord[],
   limit: number = 5,
@@ -160,7 +181,7 @@ export function getRecentEnvironments(
     .slice(0, limit);
 }
 
-// Ìí¼ÓĞÂµÄº¯Êı£º¸üĞÂ»·¾³ĞÅÏ¢
+// ï¿½ï¿½ï¿½ï¿½ï¿½ÂµÄºï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½Â»ï¿½ï¿½ï¿½ï¿½ï¿½Ï¢
 export function updateEnvironment(
   records: EnvironmentRecord[],
   envId: string,
