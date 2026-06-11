@@ -2131,18 +2131,37 @@
         const method = (options.method || "GET").toUpperCase();
         const maxAttempts = method === "GET" ? 2 : 1;
         let lastError = null;
+        const requestStartedAt = performance.now();
         for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+          const attemptStartedAt = performance.now();
           try {
-            return await fetch(url, options);
+            const response = await fetch(url, options);
+            const elapsedMs = Math.round(performance.now() - attemptStartedAt);
+            if (url !== "/api/client-log" && (elapsedMs >= 800 || attempt > 1)) {
+              writePerfLog("fetch.success", {
+                attempt,
+                maxAttempts,
+                method,
+                status: response.status,
+                elapsedMs,
+                totalElapsedMs: Math.round(performance.now() - requestStartedAt),
+                url,
+              });
+            }
+            return response;
           } catch (error) {
             lastError = error;
-            writePerfLog("client.fetch.error", {
-              attempt,
-              maxAttempts,
-              method,
-              message: String(error),
-              url,
-            });
+            if (url !== "/api/client-log") {
+              writePerfLog("fetch.error", {
+                attempt,
+                maxAttempts,
+                method,
+                elapsedMs: Math.round(performance.now() - attemptStartedAt),
+                totalElapsedMs: Math.round(performance.now() - requestStartedAt),
+                message: String(error),
+                url,
+              });
+            }
             if (attempt >= maxAttempts || !isRetriableFetchError(error)) {
               break;
             }
@@ -2154,13 +2173,31 @@
 
       async function getJson(url, options) {
         let response;
+        const startedAt = performance.now();
         try {
           response = await fetchWithLocalRetry(url, options);
         } catch (error) {
+          if (url !== "/api/client-log") {
+            writePerfLog("api.request.failed", {
+              method: (options?.method || "GET").toUpperCase(),
+              elapsedMs: Math.round(performance.now() - startedAt),
+              message: String(error),
+              url,
+            });
+          }
           if (isRetriableFetchError(error)) {
             throw new Error(`Local API unavailable: ${String(error)}`);
           }
           throw error;
+        }
+        const responseElapsedMs = Math.round(performance.now() - startedAt);
+        if (url !== "/api/client-log" && responseElapsedMs >= 1200) {
+          writePerfLog("api.request.slow", {
+            method: (options?.method || "GET").toUpperCase(),
+            elapsedMs: responseElapsedMs,
+            status: response.status,
+            url,
+          });
         }
         if (!response.ok) {
           const text = await response.text();
@@ -3051,11 +3088,19 @@
       }
 
       async function fetchDirectoryEntries(remotePath) {
+        const requestStartedAt = performance.now();
         const payload = await getJson(
           `/api/environments/${encodeURIComponent(state.selectedId)}/files?path=${encodeURIComponent(remotePath)}`,
         );
         const entries = payload.entries || [];
         state.explorerEntries.set(remotePath, entries);
+        writePerfLog("directory.fetch", {
+          environmentId: state.selectedId,
+          path: remotePath,
+          entryCount: entries.length,
+          childDirCountsComplete: payload.childDirCountsComplete !== false,
+          elapsedMs: Math.round(performance.now() - requestStartedAt),
+        });
         return entries;
       }
 
@@ -3142,21 +3187,33 @@
         }
       }
 
-      function renderExplorer() {
+      function renderExplorer(options = {}) {
+        const preserveScroll = options.preserveScroll !== false;
+        const previousScrollTop = explorer.scrollTop;
+        const previousPath = explorer.dataset.renderPath || "";
         explorer.innerHTML = "";
         currentPath.textContent = state.currentPath || "No environment selected";
         renderActiveEnvironmentSummary();
         renderTerminalPanel();
         if (!state.selectedId) {
           explorer.innerHTML = '<div class="muted">Select an environment first.</div>';
+          explorer.dataset.renderPath = "";
           return;
         }
         const rootEntries = state.currentPath ? state.explorerEntries.get(state.currentPath) || [] : [];
         if (!rootEntries.length) {
           explorer.innerHTML = '<div class="muted">This directory is empty.</div>';
+          explorer.dataset.renderPath = state.currentPath || "";
           return;
         }
         appendExplorerEntries(explorer, rootEntries, 0);
+        const nextPath = state.currentPath || "";
+        explorer.dataset.renderPath = nextPath;
+        if (preserveScroll && previousPath === nextPath) {
+          window.requestAnimationFrame(() => {
+            explorer.scrollTop = previousScrollTop;
+          });
+        }
       }
 
       function basename(path) {

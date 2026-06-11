@@ -46,6 +46,14 @@ const childDirectoryPrefetchConcurrency = Number.parseInt(
   process.env.REMOTE_IDE_CHILD_DIRECTORY_PREFETCH_CONCURRENCY ?? "4",
   10,
 );
+const childDirectoryProbeBudget = Number.parseInt(
+  process.env.REMOTE_IDE_CHILD_DIRECTORY_PROBE_BUDGET ?? "4",
+  10,
+);
+const childDirectoryPrefetchCandidateLimit = Number.parseInt(
+  process.env.REMOTE_IDE_CHILD_DIRECTORY_PREFETCH_CANDIDATE_LIMIT ?? "4",
+  10,
+);
 const LSP_HOVER_TIMEOUT_MS = 5000;
 const LSP_DEFINITION_TIMEOUT_MS = 8000;
 const LSP_COMPLETION_TIMEOUT_MS = 3500;
@@ -90,7 +98,8 @@ const directoryCache = new Map<
   string,
   {
     fetchedAt: number;
-    entries: Awaited<ReturnType<typeof listRemoteDirectory>>;
+    entries: Awaited<ReturnType<typeof listRemoteDirectory>>["entries"];
+    childDirCountsComplete: boolean;
   }
 >();
 
@@ -205,17 +214,19 @@ function getCachedDirectoryEntries(environmentId: string, remotePath: string) {
     directoryCache.delete(key);
     return null;
   }
-  return cached.entries;
+  return cached;
 }
 
 function setCachedDirectoryEntries(
   environmentId: string,
   remotePath: string,
-  entries: Awaited<ReturnType<typeof listRemoteDirectory>>,
+  entries: Awaited<ReturnType<typeof listRemoteDirectory>>["entries"],
+  childDirCountsComplete = true,
 ): void {
   directoryCache.set(makeDirectoryCacheKey(environmentId, remotePath), {
     fetchedAt: Date.now(),
     entries,
+    childDirCountsComplete,
   });
 }
 
@@ -293,9 +304,9 @@ function commandLikelyMutatesFilesystem(command: string): boolean {
 function refreshDirectoryCacheForPath(
   environmentId: string,
   remotePath: string,
-  entries: Awaited<ReturnType<typeof listRemoteDirectory>>,
+  entries: Awaited<ReturnType<typeof listRemoteDirectory>>["entries"],
 ): void {
-  setCachedDirectoryEntries(environmentId, remotePath, entries);
+  setCachedDirectoryEntries(environmentId, remotePath, entries, true);
   perfLog("server.directory.cache.refresh", {
     environmentId,
     remotePath,
@@ -305,7 +316,9 @@ function refreshDirectoryCacheForPath(
 
 const directoryPrefetchInflight = new Map<string, Promise<void>>();
 
-function summarizePrefetchCandidate(entry: Awaited<ReturnType<typeof listRemoteDirectory>>[number]) {
+function summarizePrefetchCandidate(
+  entry: Awaited<ReturnType<typeof listRemoteDirectory>>["entries"][number],
+) {
   return {
     path: entry.path,
     childEntryCount: entry.childEntryCount ?? null,
@@ -315,15 +328,18 @@ function summarizePrefetchCandidate(entry: Awaited<ReturnType<typeof listRemoteD
 async function prefetchSmallChildDirectories(
   environment: EnvironmentRecord,
   parentPath: string,
-  entries: Awaited<ReturnType<typeof listRemoteDirectory>>,
+  entries: Awaited<ReturnType<typeof listRemoteDirectory>>["entries"],
 ): Promise<void> {
-  const candidates = entries.filter(
-    (entry) =>
-      entry.isDirectory &&
-      typeof entry.childEntryCount === "number" &&
-      entry.childEntryCount >= 0 &&
-      entry.childEntryCount < smallDirectoryPrefetchThreshold,
-  );
+  const candidates = entries
+    .filter(
+      (entry) =>
+        entry.isDirectory &&
+        typeof entry.childEntryCount === "number" &&
+        entry.childEntryCount >= 0 &&
+        entry.childEntryCount < smallDirectoryPrefetchThreshold,
+    )
+    .sort((a, b) => (a.childEntryCount ?? Number.MAX_SAFE_INTEGER) - (b.childEntryCount ?? Number.MAX_SAFE_INTEGER))
+    .slice(0, Math.max(0, childDirectoryPrefetchCandidateLimit));
   if (!candidates.length) {
     return;
   }
@@ -333,6 +349,7 @@ async function prefetchSmallChildDirectories(
     hostAlias: environment.hostAlias,
     parentPath,
     candidateCount: candidates.length,
+    candidateLimit: childDirectoryPrefetchCandidateLimit,
     threshold: smallDirectoryPrefetchThreshold,
     concurrency: childDirectoryPrefetchConcurrency,
     candidates: candidates.map(summarizePrefetchCandidate),
@@ -354,17 +371,17 @@ async function prefetchSmallChildDirectories(
         const task = (async () => {
           const startedAt = Date.now();
           try {
-            const childEntries = await listRemoteDirectory(environment, next.path, {
+            const childListing = await listRemoteDirectory(environment, next.path, {
               includeFileSizes: false,
               includeChildDirCounts: false,
             });
-            setCachedDirectoryEntries(environment.id, next.path, childEntries);
+            setCachedDirectoryEntries(environment.id, next.path, childListing.entries, childListing.childDirCountsComplete);
             perfLog("server.directory.prefetch.complete", {
               environmentId: environment.id,
               hostAlias: environment.hostAlias,
               parentPath,
               remotePath: next.path,
-              entryCount: childEntries.length,
+              entryCount: childListing.entries.length,
               elapsedMs: Date.now() - startedAt,
             });
           } catch (error) {
@@ -773,12 +790,14 @@ app.get("/api/environments/:id/files", async (req, res) => {
         environmentId: selected.id,
         hostAlias: selected.hostAlias,
         remotePath,
-        entryCount: cachedEntries.length,
+        entryCount: cachedEntries.entries.length,
+        childDirCountsComplete: cachedEntries.childDirCountsComplete,
       });
       res.json({
         ok: true,
         path: remotePath,
-        entries: cachedEntries,
+        entries: cachedEntries.entries,
+        childDirCountsComplete: cachedEntries.childDirCountsComplete,
         cached: true,
       });
       return;
@@ -788,27 +807,31 @@ app.get("/api/environments/:id/files", async (req, res) => {
       hostAlias: selected.hostAlias,
       remotePath,
     });
-    const entries = await listRemoteDirectory(selected, remotePath, {
+    const listing = await listRemoteDirectory(selected, remotePath, {
       includeFileSizes: false,
       includeChildDirCounts: true,
       childDirCountLimit: childDirectoryProbeLimit,
+      maxChildDirCountProbes: childDirectoryProbeBudget,
     });
-    setCachedDirectoryEntries(selected.id, remotePath, entries);
+    setCachedDirectoryEntries(selected.id, remotePath, listing.entries, listing.childDirCountsComplete);
     perfLog("server.directory.list", {
       environmentId: selected.id,
       hostAlias: selected.hostAlias,
       remotePath,
-      entryCount: entries.length,
+      entryCount: listing.entries.length,
       elapsedMs: Date.now() - startedAt,
       includeFileSizes: false,
       includeChildDirCounts: true,
+      maxChildDirCountProbes: childDirectoryProbeBudget,
+      childDirCountsComplete: listing.childDirCountsComplete,
     });
     res.json({
       ok: true,
       path: remotePath,
-      entries,
+      entries: listing.entries,
+      childDirCountsComplete: listing.childDirCountsComplete,
     });
-    void prefetchSmallChildDirectories(selected, remotePath, entries);
+    void prefetchSmallChildDirectories(selected, remotePath, listing.entries);
   } catch (error) {
     perfLog("server.directory.list.error", {
       environmentId: selected.id,
@@ -1441,8 +1464,8 @@ app.post("/api/environments/:id/lsp/completion", async (req, res) => {
       if (mutates) {
         for (const path of refreshDirectories) {
           try {
-            const entries = await listRemoteDirectory(selected, path);
-            refreshDirectoryCacheForPath(selected.id, path, entries);
+            const listing = await listRemoteDirectory(selected, path);
+            refreshDirectoryCacheForPath(selected.id, path, listing.entries);
           } catch {
             invalidateDirectoryCachePath(selected.id, path);
           }

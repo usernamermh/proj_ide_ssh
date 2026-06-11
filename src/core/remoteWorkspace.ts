@@ -38,7 +38,7 @@ export function runRemoteShellCommand(
   cwd?: string | null,
 ): Promise<RemoteShellCommandResult> {
   const startDir = cwd || environment.defaultWorkspacePath || "~";
-  const cwdMarker = "__CODEX_PWD__";
+  const cwdMarker = "__CODEX_CWD__";
   const exitMarker = "__CODEX_EXIT__";
   const script = [
     `TARGET_DIR=${shellEscape(startDir)}`,
@@ -47,8 +47,8 @@ export function runRemoteShellCommand(
     command,
     `}`,
     `CODE=$?`,
-    `printf '\\n${cwdMarker}%s\\n' "$PWD"`,
-    `printf '${exitMarker}%s\\n' "$CODE"`,
+    `printf '\\n${cwdMarker}\\n%s\\n' "$PWD"`,
+    `printf '${exitMarker}\\n%s\\n' "$CODE"`,
     "exit 0",
   ].join("\n");
 
@@ -57,25 +57,51 @@ export function runRemoteShellCommand(
     mode: "terminal",
   }).then((result) => {
     const combined = `${result.stdout}${result.stderr}`;
-    const cwdMatch = combined.match(new RegExp(`${cwdMarker}([^\\n]*)`));
-    const exitMatch = combined.match(new RegExp(`${exitMarker}([^\\n]*)`));
-    const cleaned = combined
-      .replace(new RegExp(`\\n?${cwdMarker}[^\\n]*\\n?`, "g"), "")
-      .replace(new RegExp(`\\n?${exitMarker}[^\\n]*\\n?`, "g"), "")
-      .trimEnd();
-    const resolvedCwd = cwdMatch?.[1]?.trim() || startDir;
-    const resolvedExitCode = Number.parseInt(exitMatch?.[1] ?? "1", 10);
-    if (!cwdMatch || !exitMatch) {
+    const lines = combined.replace(/\r\n/g, "\n").split("\n");
+    let cwdIndex = -1;
+    let exitIndex = -1;
+    for (let index = lines.length - 1; index >= 0; index -= 1) {
+      if (exitIndex === -1 && lines[index] === exitMarker) {
+        exitIndex = index;
+        continue;
+      }
+      if (cwdIndex === -1 && lines[index] === cwdMarker) {
+        cwdIndex = index;
+        if (exitIndex !== -1) {
+          break;
+        }
+      }
+    }
+    const cwdValue = cwdIndex >= 0 ? (lines[cwdIndex + 1] ?? "").trim() : "";
+    const exitValue = exitIndex >= 0 ? (lines[exitIndex + 1] ?? "").trim() : "";
+    const markerLines = new Set<number>();
+    if (cwdIndex >= 0) {
+      markerLines.add(cwdIndex);
+      markerLines.add(cwdIndex + 1);
+    }
+    if (exitIndex >= 0) {
+      markerLines.add(exitIndex);
+      markerLines.add(exitIndex + 1);
+    }
+    const cleaned = lines
+      .filter((_line, index) => !markerLines.has(index))
+      .join("\n")
+      .replace(/\n+$/g, "");
+    const resolvedCwd = cwdValue || startDir;
+    const resolvedExitCode = Number.parseInt(exitValue || "1", 10);
+    if (cwdIndex === -1 || exitIndex === -1 || Number.isNaN(resolvedExitCode)) {
       const cacheKey = environmentCacheKey(environment);
       perfLog("shell.exec.parseWarning", {
         cacheKey,
         command,
         combinedTail: trimLogText(combined),
-        cwdMarkerFound: Boolean(cwdMatch),
+        cwdMarkerFound: cwdIndex >= 0,
         environmentId: environment.id,
-        exitMarkerFound: Boolean(exitMatch),
+        exitMarkerFound: exitIndex >= 0,
         hostAlias: environment.hostAlias,
         requestedCwd: cwd ?? null,
+        parsedCwd: cwdValue,
+        parsedExitCode: exitValue,
         startDir,
       });
     }

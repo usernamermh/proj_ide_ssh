@@ -16,6 +16,7 @@ export interface ListRemoteDirectoryOptions {
   includeFileSizes?: boolean;
   includeChildDirCounts?: boolean;
   childDirCountLimit?: number;
+  maxChildDirCountProbes?: number;
 }
 
 interface SftpSession {
@@ -208,11 +209,12 @@ async function tryListRemoteDirectoryViaExec(
   environment: EnvironmentRecord,
   remotePath: string,
   options: ListRemoteDirectoryOptions = {},
-): Promise<RemoteDirectoryEntry[] | null> {
+): Promise<{ entries: RemoteDirectoryEntry[]; childDirCountsComplete: boolean } | null> {
   const startedAt = Date.now();
   const includeFileSizes = options.includeFileSizes ?? false;
   const includeChildDirCounts = options.includeChildDirCounts ?? false;
   const childDirCountLimit = Math.max(1, options.childDirCountLimit ?? 100);
+  const maxChildDirCountProbes = Math.max(0, options.maxChildDirCountProbes ?? Number.MAX_SAFE_INTEGER);
   const command = [
     "python - <<'PY'",
     "import json",
@@ -221,6 +223,9 @@ async function tryListRemoteDirectoryViaExec(
     `include_file_sizes = ${includeFileSizes ? "True" : "False"}`,
     `include_child_dir_counts = ${includeChildDirCounts ? "True" : "False"}`,
     `child_dir_count_limit = ${childDirCountLimit}`,
+    `max_child_dir_count_probes = ${maxChildDirCountProbes}`,
+    "child_dir_count_probes = 0",
+    "child_dir_counts_complete = True",
     "entries = []",
     "with os.scandir(path) as iterator:",
     "    for entry in iterator:",
@@ -240,18 +245,22 @@ async function tryListRemoteDirectoryViaExec(
     "                size = 0",
     "        child_entry_count = None",
     "        if include_child_dir_counts and is_directory:",
-    "            count = 0",
-    "            try:",
-    "                with os.scandir(full_path) as child_iterator:",
-    "                    for child_entry in child_iterator:",
-    "                        if child_entry.name in ('.', '..'):",
-    "                            continue",
-    "                        count += 1",
-    "                        if count > child_dir_count_limit:",
-    "                            break",
-    "                child_entry_count = count",
-    "            except OSError:",
-    "                child_entry_count = None",
+    "            if child_dir_count_probes < max_child_dir_count_probes:",
+    "                count = 0",
+    "                try:",
+    "                    with os.scandir(full_path) as child_iterator:",
+    "                        for child_entry in child_iterator:",
+    "                            if child_entry.name in ('.', '..'):",
+    "                                continue",
+    "                            count += 1",
+    "                            if count > child_dir_count_limit:",
+    "                                break",
+    "                    child_entry_count = count",
+    "                    child_dir_count_probes += 1",
+    "                except OSError:",
+    "                    child_entry_count = None",
+    "            else:",
+    "                child_dir_counts_complete = False",
     "        entries.append({",
     "            'name': entry.name,",
     "            'path': full_path,",
@@ -260,7 +269,10 @@ async function tryListRemoteDirectoryViaExec(
     "            'childEntryCount': child_entry_count,",
     "            'detailsLoaded': include_file_sizes,",
     "        })",
-    "print(json.dumps(entries, ensure_ascii=False))",
+    "print(json.dumps({",
+    "    'entries': entries,",
+    "    'childDirCountsComplete': child_dir_counts_complete,",
+    "}, ensure_ascii=False))",
     "PY",
   ].join("\n");
 
@@ -281,7 +293,12 @@ async function tryListRemoteDirectoryViaExec(
       });
       return null;
     }
-    const entries = JSON.parse(result.stdout) as RemoteDirectoryEntry[];
+    const payload = JSON.parse(result.stdout) as {
+      entries?: RemoteDirectoryEntry[];
+      childDirCountsComplete?: boolean;
+    };
+    const entries = Array.isArray(payload.entries) ? payload.entries : [];
+    const childDirCountsComplete = payload.childDirCountsComplete !== false;
     perfLog("remoteFs.readdir.fastPath", {
       hostAlias: environment.hostAlias,
       remotePath,
@@ -289,13 +306,18 @@ async function tryListRemoteDirectoryViaExec(
       elapsedMs: Date.now() - startedAt,
       includeFileSizes,
       includeChildDirCounts,
+      maxChildDirCountProbes,
+      childDirCountsComplete,
     });
-    return entries.sort((a, b) => {
-      if (a.isDirectory !== b.isDirectory) {
-        return a.isDirectory ? -1 : 1;
-      }
-      return a.name.localeCompare(b.name);
-    });
+    return {
+      entries: entries.sort((a, b) => {
+        if (a.isDirectory !== b.isDirectory) {
+          return a.isDirectory ? -1 : 1;
+        }
+        return a.name.localeCompare(b.name);
+      }),
+      childDirCountsComplete,
+    };
   } catch (error) {
     perfLog("remoteFs.readdir.fastPath.error", {
       hostAlias: environment.hostAlias,
@@ -402,21 +424,21 @@ export async function listRemoteDirectory(
   environment: EnvironmentRecord,
   remotePath: string,
   options: ListRemoteDirectoryOptions = {},
-): Promise<RemoteDirectoryEntry[]> {
+): Promise<{ entries: RemoteDirectoryEntry[]; childDirCountsComplete: boolean }> {
   const startedAt = Date.now();
   const includeFileSizes = options.includeFileSizes ?? false;
-  const fastPathEntries = await tryListRemoteDirectoryViaExec(environment, remotePath, options);
-  if (fastPathEntries) {
+  const fastPathResult = await tryListRemoteDirectoryViaExec(environment, remotePath, options);
+  if (fastPathResult) {
     perfLog("remoteFs.readdir", {
       hostAlias: environment.hostAlias,
       remotePath,
-      entryCount: fastPathEntries.length,
+      entryCount: fastPathResult.entries.length,
       readdirElapsedMs: Date.now() - startedAt,
       totalElapsedMs: Date.now() - startedAt,
       via: "exec",
       includeFileSizes,
     });
-    return fastPathEntries;
+    return fastPathResult;
   }
   const { lease, sftp } = await connectSftp(environment);
   try {
@@ -440,15 +462,18 @@ export async function listRemoteDirectory(
       includeFileSizes,
     });
 
-    return entries
-      .filter((entry) => entry.filename !== "." && entry.filename !== "..")
-      .map((entry) => mapFileEntry(remotePath, entry, options))
-      .sort((a, b) => {
-        if (a.isDirectory !== b.isDirectory) {
-          return a.isDirectory ? -1 : 1;
-        }
-        return a.name.localeCompare(b.name);
-      });
+    return {
+      entries: entries
+        .filter((entry) => entry.filename !== "." && entry.filename !== "..")
+        .map((entry) => mapFileEntry(remotePath, entry, options))
+        .sort((a, b) => {
+          if (a.isDirectory !== b.isDirectory) {
+            return a.isDirectory ? -1 : 1;
+          }
+          return a.name.localeCompare(b.name);
+        }),
+      childDirCountsComplete: !options.includeChildDirCounts,
+    };
   } finally {
     await finalizeSftpUse(environment, lease);
   }

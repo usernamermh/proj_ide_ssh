@@ -151,6 +151,7 @@ export interface FileListResponse {
     childEntryCount?: number | null;
     detailsLoaded?: boolean;
   }>;
+  childDirCountsComplete?: boolean;
 }
 
 export interface FileContentResponse {

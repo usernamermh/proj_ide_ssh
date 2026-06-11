@@ -1,5 +1,5 @@
 import { Client, ClientChannel } from "ssh2";
-import { acquireSshLease, releaseSshLease, SshLease } from "./sshSessionPool";
+import { acquireSshLease, releaseSshLease, SshLease, trimLogText } from "./sshSessionPool";
 import { perfLog } from "./perfLog";
 import {
   EnvironmentRecord,
@@ -69,6 +69,78 @@ function shellEscape(value: string): string {
 
 const LSP_IDLE_TIMEOUT_MS = Number.parseInt(process.env.REMOTE_IDE_LSP_IDLE_TIMEOUT_MS ?? "300000", 10);
 
+function summarizeRpcParams(method: string, params: unknown): Record<string, unknown> {
+  if (!params || typeof params !== "object") {
+    return {};
+  }
+  if (method === "initialize") {
+    const payload = params as {
+      rootUri?: string;
+      rootPath?: string;
+      workspaceFolders?: Array<{ uri?: string; name?: string }>;
+    };
+    return {
+      rootUri: payload.rootUri ?? "",
+      rootPath: payload.rootPath ?? "",
+      workspaceFolders: payload.workspaceFolders?.map((item) => item.uri ?? item.name ?? "") ?? [],
+    };
+  }
+  if (method === "textDocument/didOpen") {
+    const payload = params as {
+      textDocument?: { uri?: string; languageId?: string; version?: number; text?: string };
+    };
+    return {
+      uri: payload.textDocument?.uri ?? "",
+      languageId: payload.textDocument?.languageId ?? "",
+      version: payload.textDocument?.version ?? null,
+      textLength: payload.textDocument?.text?.length ?? 0,
+    };
+  }
+  if (method === "textDocument/didChange") {
+    const payload = params as {
+      textDocument?: { uri?: string; version?: number };
+      contentChanges?: Array<{ text?: string }>;
+    };
+    return {
+      uri: payload.textDocument?.uri ?? "",
+      version: payload.textDocument?.version ?? null,
+      textLength: payload.contentChanges?.[0]?.text?.length ?? 0,
+    };
+  }
+  if (method === "textDocument/didSave") {
+    const payload = params as { textDocument?: { uri?: string } };
+    return {
+      uri: payload.textDocument?.uri ?? "",
+    };
+  }
+  if (
+    method === "textDocument/hover" ||
+    method === "textDocument/definition" ||
+    method === "textDocument/completion"
+  ) {
+    const payload = params as {
+      textDocument?: { uri?: string };
+      position?: { line?: number; character?: number };
+    };
+    return {
+      uri: payload.textDocument?.uri ?? "",
+      line: payload.position?.line ?? null,
+      character: payload.position?.character ?? null,
+    };
+  }
+  if (method === "workspace/configuration") {
+    const payload = params as { items?: Array<{ section?: string; scopeUri?: string }> };
+    return {
+      items:
+        payload.items?.map((item) => ({
+          section: item.section ?? "",
+          scopeUri: item.scopeUri ?? "",
+        })) ?? [],
+    };
+  }
+  return {};
+}
+
 export class RemoteLspSession {
   private readonly environment: EnvironmentRecord;
   private client: Client | null = null;
@@ -95,6 +167,8 @@ export class RemoteLspSession {
     workspacePath: "",
     lastError: "",
   };
+  private recentStdoutTail = "";
+  private recentStderrTail = "";
 
   constructor(environment: EnvironmentRecord) {
     this.environment = environment;
@@ -183,6 +257,12 @@ export class RemoteLspSession {
 
       const client = lease.conn;
       const command = `cd ${shellEscape(workspacePath)} && pyright-langserver --stdio`;
+      perfLog("lsp.start.command", {
+        environmentId: this.environment.id,
+        hostAlias: this.environment.hostAlias,
+        workspacePath,
+        command,
+      });
       client.exec(command, async (error, stream) => {
         if (error || !stream) {
           perfLog("lsp.start.error", {
@@ -216,6 +296,7 @@ export class RemoteLspSession {
           hostAlias: this.environment.hostAlias,
           workspacePath,
           elapsedMs: Date.now() - startedAt,
+          command,
         });
         finish();
       });
@@ -407,21 +488,23 @@ export class RemoteLspSession {
   }
 
   private attachStreamHandlers(stream: ClientChannel): void {
-    let recentStderr = "";
+    this.recentStdoutTail = "";
+    this.recentStderrTail = "";
 
     stream.on("data", (chunk: Buffer) => {
+      this.recentStdoutTail = `${this.recentStdoutTail}${chunk.toString("utf8")}`.slice(-4000);
       this.recvBuffer = Buffer.concat([this.recvBuffer, chunk]);
       this.drainMessages();
     });
     stream.stderr.on("data", (chunk: Buffer) => {
       const message = chunk.toString("utf8");
-      recentStderr = `${recentStderr}${message}`.slice(-4000);
+      this.recentStderrTail = `${this.recentStderrTail}${message}`.slice(-4000);
       this.status.lastError = message.trim() || this.status.lastError;
       perfLog("lsp.stream.stderr", {
         environmentId: this.environment.id,
         hostAlias: this.environment.hostAlias,
         workspacePath: this.status.workspacePath,
-        message: message.trim(),
+        message: trimLogText(message.trim()),
       });
     });
     stream.on("exit", (code: number | null, signal: string | null) => {
@@ -432,14 +515,17 @@ export class RemoteLspSession {
       ]
         .filter(Boolean)
         .join(" ");
-      this.status.lastError = recentStderr.trim() || exitSummary;
+      this.status.lastError = this.recentStderrTail.trim() || exitSummary;
       perfLog("lsp.stream.exit", {
         environmentId: this.environment.id,
         hostAlias: this.environment.hostAlias,
         workspacePath: this.status.workspacePath,
         code,
         signal,
-        stderrTail: recentStderr.trim(),
+        serverCommand: this.status.serverCommand,
+        lastError: this.status.lastError,
+        stderrTail: trimLogText(this.recentStderrTail.trim()),
+        stdoutTail: trimLogText(this.recentStdoutTail.trim()),
       });
     });
     stream.on("close", () => {
@@ -451,10 +537,12 @@ export class RemoteLspSession {
         environmentId: this.environment.id,
         hostAlias: this.environment.hostAlias,
         workspacePath: this.status.workspacePath,
+        serverCommand: this.status.serverCommand,
         lastError: this.status.lastError,
-        stderrTail: recentStderr.trim(),
+        stderrTail: trimLogText(this.recentStderrTail.trim()),
+        stdoutTail: trimLogText(this.recentStdoutTail.trim()),
       });
-      this.resetRuntimeState(recentStderr.trim() || "remote LSP stream closed");
+      this.resetRuntimeState(this.recentStderrTail.trim() || this.status.lastError || "remote LSP stream closed");
     });
   }
 
@@ -483,6 +571,8 @@ export class RemoteLspSession {
     this.stream = null;
     this.client = null;
     this.recvBuffer = Buffer.alloc(0);
+    this.recentStdoutTail = "";
+    this.recentStderrTail = "";
     if (message) {
       this.status.lastError = message;
     }
@@ -557,6 +647,14 @@ export class RemoteLspSession {
 
   private handlePayload(payload: JsonRpcResponse | JsonRpcNotification): void {
     if ("method" in payload && "id" in payload) {
+      perfLog("lsp.rpc.serverRequest", {
+        environmentId: this.environment.id,
+        hostAlias: this.environment.hostAlias,
+        workspacePath: this.status.workspacePath,
+        id: payload.id,
+        method: payload.method,
+        ...summarizeRpcParams(payload.method, payload.params),
+      });
       this.handleServerRequest(payload as JsonRpcServerRequest);
       return;
     }
@@ -566,6 +664,13 @@ export class RemoteLspSession {
       if (params?.uri) {
         this.diagnostics.set(params.uri, params.diagnostics ?? []);
       }
+      perfLog("lsp.rpc.publishDiagnostics", {
+        environmentId: this.environment.id,
+        hostAlias: this.environment.hostAlias,
+        workspacePath: this.status.workspacePath,
+        uri: params?.uri ?? "",
+        count: params?.diagnostics?.length ?? 0,
+      });
       return;
     }
 
@@ -574,10 +679,23 @@ export class RemoteLspSession {
       if (params?.message) {
         this.status.lastError = params.message;
       }
+      perfLog("lsp.rpc.windowLogMessage", {
+        environmentId: this.environment.id,
+        hostAlias: this.environment.hostAlias,
+        workspacePath: this.status.workspacePath,
+        message: trimLogText(params?.message ?? ""),
+      });
       return;
     }
 
     if ("method" in payload) {
+      perfLog("lsp.rpc.notification", {
+        environmentId: this.environment.id,
+        hostAlias: this.environment.hostAlias,
+        workspacePath: this.status.workspacePath,
+        method: payload.method,
+        ...summarizeRpcParams(payload.method, payload.params),
+      });
       return;
     }
 
@@ -587,9 +705,23 @@ export class RemoteLspSession {
     }
     this.pending.delete(payload.id);
     if (payload.error) {
+      perfLog("lsp.rpc.response.error", {
+        environmentId: this.environment.id,
+        hostAlias: this.environment.hostAlias,
+        workspacePath: this.status.workspacePath,
+        id: payload.id,
+        code: payload.error.code,
+        message: payload.error.message,
+      });
       pending.reject(new Error(payload.error.message));
       return;
     }
+    perfLog("lsp.rpc.response", {
+      environmentId: this.environment.id,
+      hostAlias: this.environment.hostAlias,
+      workspacePath: this.status.workspacePath,
+      id: payload.id,
+    });
     pending.resolve(payload.result);
   }
 
@@ -611,6 +743,14 @@ export class RemoteLspSession {
 
     const promise = new Promise<unknown>((resolve, reject) => {
       this.pending.set(id, { resolve, reject });
+    });
+    perfLog("lsp.rpc.request", {
+      environmentId: this.environment.id,
+      hostAlias: this.environment.hostAlias,
+      workspacePath: this.status.workspacePath,
+      id,
+      method,
+      ...summarizeRpcParams(method, params),
     });
     stream.write(formatJsonRpcMessage(payload));
     return promise.finally(() => {
@@ -647,6 +787,13 @@ export class RemoteLspSession {
       method,
       params,
     };
+    perfLog("lsp.rpc.notify", {
+      environmentId: this.environment.id,
+      hostAlias: this.environment.hostAlias,
+      workspacePath: this.status.workspacePath,
+      method,
+      ...summarizeRpcParams(method, params),
+    });
     stream.write(formatJsonRpcMessage(payload));
   }
 
@@ -662,6 +809,13 @@ export class RemoteLspSession {
       jsonrpc: "2.0",
       id,
       result,
+    });
+    perfLog("lsp.rpc.respond", {
+      environmentId: this.environment.id,
+      hostAlias: this.environment.hostAlias,
+      workspacePath: this.status.workspacePath,
+      id,
+      resultPreview: trimLogText(JSON.stringify(result)),
     });
     stream.write(`Content-Length: ${Buffer.byteLength(body, "utf8")}\r\n\r\n${body}`);
   }
@@ -745,6 +899,10 @@ export class RemoteLspSession {
       hostAlias: this.environment.hostAlias,
       workspacePath: this.status.workspacePath,
       reason,
+      serverCommand: this.status.serverCommand,
+      lastError: this.status.lastError,
+      stderrTail: trimLogText(this.recentStderrTail.trim()),
+      stdoutTail: trimLogText(this.recentStdoutTail.trim()),
     });
   }
 }
@@ -814,19 +972,19 @@ export class RemoteLspSessionManager {
   }
 }
 
-// 获取所有活跃会话的 ID 列表
+// 禄帽脠隆脣霉脫脨禄卯脭戮禄谩禄掳碌脛 ID 脕脨卤铆
 export function getAllActiveSessionIds(manager: RemoteLspSessionManager): string[] {
   return [...manager["sessions"].keys()];
 }
 
-// 重置所有会话
+// 脰脴脰脙脣霉脫脨禄谩禄掳
 export function resetAllSessions(manager: RemoteLspSessionManager, reason = "all sessions reset"): void {
   for (const envId of manager["sessions"].keys()) {
     manager.resetSession(envId, reason);
   }
 }
 
-// 获取会话统计信息
+// 禄帽脠隆禄谩禄掳脥鲁录脝脨脜脧垄
 export function getSessionStats(manager: RemoteLspSessionManager): {
   count: number;
   connected: number;
