@@ -34,6 +34,18 @@ const port = Number.parseInt(process.env.PORT ?? "3060", 10);
 const defaultConfigPath = process.env.SSH_CONFIG_PATH ?? "C:\\Users\\YZS\\.ssh\\config_common.txt";
 const sftpIdleTimeoutMs = Number.parseInt(process.env.REMOTE_IDE_SFTP_IDLE_TIMEOUT_MS ?? "900000", 10);
 const directoryCacheTtlMs = Number.parseInt(process.env.REMOTE_IDE_DIRECTORY_CACHE_TTL_MS ?? "5000", 10);
+const smallDirectoryPrefetchThreshold = Number.parseInt(
+  process.env.REMOTE_IDE_SMALL_DIRECTORY_PREFETCH_THRESHOLD ?? "100",
+  10,
+);
+const childDirectoryProbeLimit = Number.parseInt(
+  process.env.REMOTE_IDE_CHILD_DIRECTORY_PROBE_LIMIT ?? String(smallDirectoryPrefetchThreshold + 1),
+  10,
+);
+const childDirectoryPrefetchConcurrency = Number.parseInt(
+  process.env.REMOTE_IDE_CHILD_DIRECTORY_PREFETCH_CONCURRENCY ?? "4",
+  10,
+);
 const LSP_HOVER_TIMEOUT_MS = 5000;
 const LSP_DEFINITION_TIMEOUT_MS = 8000;
 const LSP_COMPLETION_TIMEOUT_MS = 3500;
@@ -289,6 +301,90 @@ function refreshDirectoryCacheForPath(
     remotePath,
     entryCount: entries.length,
   });
+}
+
+const directoryPrefetchInflight = new Map<string, Promise<void>>();
+
+function summarizePrefetchCandidate(entry: Awaited<ReturnType<typeof listRemoteDirectory>>[number]) {
+  return {
+    path: entry.path,
+    childEntryCount: entry.childEntryCount ?? null,
+  };
+}
+
+async function prefetchSmallChildDirectories(
+  environment: EnvironmentRecord,
+  parentPath: string,
+  entries: Awaited<ReturnType<typeof listRemoteDirectory>>,
+): Promise<void> {
+  const candidates = entries.filter(
+    (entry) =>
+      entry.isDirectory &&
+      typeof entry.childEntryCount === "number" &&
+      entry.childEntryCount >= 0 &&
+      entry.childEntryCount < smallDirectoryPrefetchThreshold,
+  );
+  if (!candidates.length) {
+    return;
+  }
+
+  perfLog("server.directory.prefetch.requested", {
+    environmentId: environment.id,
+    hostAlias: environment.hostAlias,
+    parentPath,
+    candidateCount: candidates.length,
+    threshold: smallDirectoryPrefetchThreshold,
+    concurrency: childDirectoryPrefetchConcurrency,
+    candidates: candidates.map(summarizePrefetchCandidate),
+  });
+
+  const queue = [...candidates];
+  const workerCount = Math.max(1, Math.min(childDirectoryPrefetchConcurrency, queue.length));
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (queue.length) {
+        const next = queue.shift();
+        if (!next) {
+          return;
+        }
+        const cacheKey = makeDirectoryCacheKey(environment.id, next.path);
+        if (directoryPrefetchInflight.has(cacheKey) || getCachedDirectoryEntries(environment.id, next.path)) {
+          continue;
+        }
+        const task = (async () => {
+          const startedAt = Date.now();
+          try {
+            const childEntries = await listRemoteDirectory(environment, next.path, {
+              includeFileSizes: false,
+              includeChildDirCounts: false,
+            });
+            setCachedDirectoryEntries(environment.id, next.path, childEntries);
+            perfLog("server.directory.prefetch.complete", {
+              environmentId: environment.id,
+              hostAlias: environment.hostAlias,
+              parentPath,
+              remotePath: next.path,
+              entryCount: childEntries.length,
+              elapsedMs: Date.now() - startedAt,
+            });
+          } catch (error) {
+            perfLog("server.directory.prefetch.error", {
+              environmentId: environment.id,
+              hostAlias: environment.hostAlias,
+              parentPath,
+              remotePath: next.path,
+              elapsedMs: Date.now() - startedAt,
+              message: error instanceof Error ? error.message : String(error),
+            });
+          } finally {
+            directoryPrefetchInflight.delete(cacheKey);
+          }
+        })();
+        directoryPrefetchInflight.set(cacheKey, task);
+        await task;
+      }
+    }),
+  );
 }
 
 function applyNoStore(res: express.Response): void {
@@ -621,8 +717,35 @@ app.get("/api/environments/:id/probe", async (req, res) => {
     res.status(404).json({ ok: false, message: "environment not found" });
     return;
   }
-  const probe = await probeEnvironment(selected);
-  res.json(probe);
+  perfLog("server.probe.requested", {
+    environmentId: selected.id,
+    hostAlias: selected.hostAlias,
+    hostName: selected.hostName,
+    port: selected.port,
+    user: selected.user,
+  });
+  try {
+    const probe = await probeEnvironment(selected);
+    perfLog("server.probe.result", {
+      environmentId: selected.id,
+      hostAlias: selected.hostAlias,
+      sshMessage: probe.ssh?.message ?? "",
+      sshOk: probe.ssh?.ok ?? null,
+      tcpMessage: probe.tcp.message,
+      tcpOk: probe.tcp.ok,
+    });
+    res.json(probe);
+  } catch (error) {
+    perfLog("server.probe.error", {
+      environmentId: selected.id,
+      hostAlias: selected.hostAlias,
+      message: error instanceof Error ? error.message : "probe failed",
+    });
+    res.status(500).json({
+      ok: false,
+      message: error instanceof Error ? error.message : "probe failed",
+    });
+  }
 });
 
 app.get("/api/environments/:id/files", async (req, res) => {
@@ -665,7 +788,11 @@ app.get("/api/environments/:id/files", async (req, res) => {
       hostAlias: selected.hostAlias,
       remotePath,
     });
-    const entries = await listRemoteDirectory(selected, remotePath);
+    const entries = await listRemoteDirectory(selected, remotePath, {
+      includeFileSizes: false,
+      includeChildDirCounts: true,
+      childDirCountLimit: childDirectoryProbeLimit,
+    });
     setCachedDirectoryEntries(selected.id, remotePath, entries);
     perfLog("server.directory.list", {
       environmentId: selected.id,
@@ -673,12 +800,15 @@ app.get("/api/environments/:id/files", async (req, res) => {
       remotePath,
       entryCount: entries.length,
       elapsedMs: Date.now() - startedAt,
+      includeFileSizes: false,
+      includeChildDirCounts: true,
     });
     res.json({
       ok: true,
       path: remotePath,
       entries,
     });
+    void prefetchSmallChildDirectories(selected, remotePath, entries);
   } catch (error) {
     perfLog("server.directory.list.error", {
       environmentId: selected.id,

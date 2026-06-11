@@ -1,4 +1,5 @@
 import { Client, ClientChannel } from "ssh2";
+import { acquireSshLease, releaseSshLease, SshLease } from "./sshSessionPool";
 import { perfLog } from "./perfLog";
 import {
   EnvironmentRecord,
@@ -71,6 +72,7 @@ const LSP_IDLE_TIMEOUT_MS = Number.parseInt(process.env.REMOTE_IDE_LSP_IDLE_TIME
 export class RemoteLspSession {
   private readonly environment: EnvironmentRecord;
   private client: Client | null = null;
+  private sshLease: SshLease | null = null;
   private stream: ClientChannel | null = null;
   private recvBuffer = Buffer.alloc(0);
   private nextId = 1;
@@ -142,10 +144,10 @@ export class RemoteLspSession {
       throw new Error("workspace path is missing for LSP startup");
     }
 
-    this.startupPromise = new Promise<void>((resolve, reject) => {
-      const client = new Client();
+    this.startupPromise = new Promise<void>(async (resolve, reject) => {
       const startedAt = Date.now();
       let settled = false;
+      let lease: SshLease | null = null;
 
       const finish = (error?: Error) => {
         if (!settled) {
@@ -158,67 +160,65 @@ export class RemoteLspSession {
         }
       };
 
-      client
-        .on("ready", () => {
-          const command = `cd ${shellEscape(workspacePath)} && pyright-langserver --stdio`;
-          client.exec(command, (error, stream) => {
-            if (error || !stream) {
-              perfLog("lsp.start.error", {
-                environmentId: this.environment.id,
-                hostAlias: this.environment.hostAlias,
-                workspacePath,
-                elapsedMs: Date.now() - startedAt,
-                stage: "exec",
-                message: error?.message ?? "failed to start remote LSP process",
-              });
-              finish(error ?? new Error("failed to start remote LSP process"));
-              return;
-            }
+      try {
+        lease = await acquireSshLease(this.environment, {
+          logLabel: "shared-lsp",
+          keepaliveInterval: 1000,
+          readyTimeoutMs: 15000,
+        });
+      } catch (error) {
+        const startupError = error instanceof Error ? error : new Error(String(error));
+        this.status.lastError = startupError.message;
+        perfLog("lsp.start.error", {
+          environmentId: this.environment.id,
+          hostAlias: this.environment.hostAlias,
+          workspacePath,
+          elapsedMs: Date.now() - startedAt,
+          stage: "connect",
+          message: startupError.message,
+        });
+        finish(startupError);
+        return;
+      }
 
-            this.client = client;
-            this.stream = stream;
-            this.status.connected = true;
-            this.status.serverCommand = command;
-            this.status.workspacePath = workspacePath;
-            this.attachStreamHandlers(stream);
-            perfLog("lsp.start", {
-              environmentId: this.environment.id,
-              hostAlias: this.environment.hostAlias,
-              workspacePath,
-              elapsedMs: Date.now() - startedAt,
-            });
-            finish();
-          });
-        })
-        .on("error", (error: Error) => {
-          this.status.lastError = error.message;
+      const client = lease.conn;
+      const command = `cd ${shellEscape(workspacePath)} && pyright-langserver --stdio`;
+      client.exec(command, async (error, stream) => {
+        if (error || !stream) {
           perfLog("lsp.start.error", {
             environmentId: this.environment.id,
             hostAlias: this.environment.hostAlias,
             workspacePath,
             elapsedMs: Date.now() - startedAt,
-            stage: "connect",
-            message: error.message,
+            stage: "exec",
+            message: error?.message ?? "failed to start remote LSP process",
           });
-          finish(error);
-        })
-        .on("close", () => {
-          perfLog("lsp.client.closed", {
-            environmentId: this.environment.id,
-            hostAlias: this.environment.hostAlias,
-            workspacePath,
-          });
-          this.resetRuntimeState("remote LSP client closed");
-        })
-        .connect({
-          host: this.environment.hostName,
-          port: this.environment.port,
-          username: this.environment.user,
-          password: this.environment.importedPassword || undefined,
-          readyTimeout: 8000,
-          tryKeyboard: Boolean(this.environment.importedPassword),
-          keepaliveInterval: 1000,
+          if (lease) {
+            await releaseSshLease(this.environment, lease, {
+              logLabel: "shared-lsp",
+              keepaliveInterval: 1000,
+              readyTimeoutMs: 15000,
+            });
+          }
+          finish(error ?? new Error("failed to start remote LSP process"));
+          return;
+        }
+
+        this.client = client;
+        this.sshLease = lease;
+        this.stream = stream;
+        this.status.connected = true;
+        this.status.serverCommand = command;
+        this.status.workspacePath = workspacePath;
+        this.attachStreamHandlers(stream);
+        perfLog("lsp.start", {
+          environmentId: this.environment.id,
+          hostAlias: this.environment.hostAlias,
+          workspacePath,
+          elapsedMs: Date.now() - startedAt,
         });
+        finish();
+      });
     });
     try {
       await this.startupPromise;
@@ -475,6 +475,7 @@ export class RemoteLspSession {
   }
 
   private resetRuntimeState(message?: string): void {
+    this.releaseSshLease();
     this.cancelIdleDisposal();
     this.status.connected = false;
     this.status.initialized = false;
@@ -485,6 +486,19 @@ export class RemoteLspSession {
     if (message) {
       this.status.lastError = message;
     }
+  }
+
+  private releaseSshLease(): void {
+    const lease = this.sshLease;
+    this.sshLease = null;
+    if (!lease) {
+      return;
+    }
+    void releaseSshLease(this.environment, lease, {
+      logLabel: "shared-lsp",
+      keepaliveInterval: 1000,
+      readyTimeoutMs: 15000,
+    });
   }
 
   private isRecoverableRequestError(error: unknown): boolean {
@@ -725,11 +739,7 @@ export class RemoteLspSession {
     } catch (_error) {
       // ignore
     }
-    try {
-      this.client?.end();
-    } catch (_error) {
-      // ignore
-    }
+    this.releaseSshLease();
     perfLog("lsp.transport.close", {
       environmentId: this.environment.id,
       hostAlias: this.environment.hostAlias,

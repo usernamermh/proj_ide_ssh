@@ -1,5 +1,5 @@
-import { Client } from "ssh2";
 import { EnvironmentRecord } from "./types";
+import { environmentCacheKey, execSshCommand, trimLogText } from "./sshSessionPool";
 import { perfLog } from "./perfLog";
 
 const ROOT_MARKERS = [
@@ -10,228 +10,20 @@ const ROOT_MARKERS = [
   ".git",
 ];
 
-interface ShellSession {
-  conn: Client;
-  idleTimer?: NodeJS.Timeout;
-  createdAt: number;
-  lastUsedAt: number;
-}
-
-const SHELL_IDLE_TIMEOUT_MS = Number.parseInt(process.env.REMOTE_IDE_SHELL_IDLE_TIMEOUT_MS ?? "60000", 10);
-const shellSessionCache = new Map<string, Promise<ShellSession>>();
-
 function shellEscape(value: string): string {
   return `'${value.replace(/'/g, `'\\''`)}'`;
 }
 
-function environmentCacheKey(environment: EnvironmentRecord): string {
-  return `${environment.user}@${environment.hostName}:${environment.port}`;
-}
-
-function shellLogPayload(environment: EnvironmentRecord, cacheKey: string): Record<string, unknown> {
-  return {
-    cacheKey,
-    environmentId: environment.id,
-    hostAlias: environment.hostAlias,
-    hostName: environment.hostName,
-    port: environment.port,
-    user: environment.user,
-  };
-}
-
-function trimLogText(value: string, limit = 4000): string {
-  return value.length > limit ? value.slice(-limit) : value;
-}
-
-function disposeShellSession(cacheKey: string, session: ShellSession): void {
-  if (session.idleTimer) {
-    clearTimeout(session.idleTimer);
-    session.idleTimer = undefined;
-  }
-  shellSessionCache.delete(cacheKey);
-  perfLog("shell.session.dispose", {
-    cacheKey,
-    lifetimeMs: Date.now() - session.createdAt,
-    idleTimeoutMs: SHELL_IDLE_TIMEOUT_MS,
-  });
-  session.conn.end();
-}
-
-function scheduleShellSessionDisposal(cacheKey: string, session: ShellSession): void {
-  if (session.idleTimer) {
-    clearTimeout(session.idleTimer);
-  }
-  perfLog("shell.session.idleScheduled", {
-    cacheKey,
-    idleTimeoutMs: SHELL_IDLE_TIMEOUT_MS,
-    ageMs: Date.now() - session.createdAt,
-  });
-  session.idleTimer = setTimeout(() => {
-    disposeShellSession(cacheKey, session);
-  }, SHELL_IDLE_TIMEOUT_MS);
-}
-
-async function connectShell(environment: EnvironmentRecord, timeoutMs = 8000): Promise<Client> {
-  const cacheKey = environmentCacheKey(environment);
-  perfLog("shell.connect.requested", {
-    ...shellLogPayload(environment, cacheKey),
-    timeoutMs,
-    cacheHas: shellSessionCache.has(cacheKey),
-    cacheSize: shellSessionCache.size,
-  });
-  const cached = shellSessionCache.get(cacheKey);
-  if (cached) {
-    const session = await cached;
-    if (session.idleTimer) {
-      clearTimeout(session.idleTimer);
-      session.idleTimer = undefined;
-    }
-    const idleForMs = Date.now() - session.lastUsedAt;
-    session.lastUsedAt = Date.now();
-    perfLog("shell.connect.reuse", {
-      ...shellLogPayload(environment, cacheKey),
-      ageMs: Date.now() - session.createdAt,
-      idleForMs,
-    });
-    return session.conn;
-  }
-
-  perfLog("shell.connect.miss", {
-    ...shellLogPayload(environment, cacheKey),
-    timeoutMs,
-  });
-
-  const pending = new Promise<ShellSession>((resolve, reject) => {
-    const startedAt = Date.now();
-    const conn = new Client();
-    conn
-      .on("ready", () => {
-        const session: ShellSession = {
-          conn,
-          createdAt: Date.now(),
-          lastUsedAt: Date.now(),
-        };
-        perfLog("shell.connect.ready", {
-          ...shellLogPayload(environment, cacheKey),
-          elapsedMs: Date.now() - startedAt,
-        });
-        conn.on("close", (hadError?: boolean) => {
-          shellSessionCache.delete(cacheKey);
-          perfLog("shell.connect.closed", {
-            ...shellLogPayload(environment, cacheKey),
-            hadError: Boolean(hadError),
-            ageMs: Date.now() - session.createdAt,
-          });
-        });
-        resolve(session);
-      })
-      .on("error", (error: Error) => {
-        shellSessionCache.delete(cacheKey);
-        perfLog("shell.connect.error", {
-          ...shellLogPayload(environment, cacheKey),
-          elapsedMs: Date.now() - startedAt,
-          message: error.message,
-        });
-        reject(error);
-      })
-      .connect({
-        host: environment.hostName,
-        port: environment.port,
-        username: environment.user,
-        password: environment.importedPassword || undefined,
-        readyTimeout: timeoutMs,
-        tryKeyboard: Boolean(environment.importedPassword),
-        keepaliveInterval: 5000,
-        keepaliveCountMax: 3,
-      });
-  });
-  shellSessionCache.set(cacheKey, pending);
-  const session = await pending;
-  return session.conn;
-}
-
-async function withShellConnection<T>(
-  environment: EnvironmentRecord,
-  runner: (conn: Client) => Promise<T>,
-): Promise<T> {
-  const cacheKey = environmentCacheKey(environment);
-  perfLog("shell.connection.checkout", {
-    ...shellLogPayload(environment, cacheKey),
-    cacheSize: shellSessionCache.size,
-  });
-  const conn = await connectShell(environment);
-  try {
-    return await runner(conn);
-  } finally {
-    const session = await shellSessionCache.get(cacheKey);
-    if (session?.conn === conn) {
-      session.lastUsedAt = Date.now();
-      perfLog("shell.connection.return", {
-        ...shellLogPayload(environment, cacheKey),
-        reused: true,
-        ageMs: Date.now() - session.createdAt,
-      });
-      scheduleShellSessionDisposal(cacheKey, session);
-    } else {
-      perfLog("shell.connection.return", {
-        ...shellLogPayload(environment, cacheKey),
-        reused: false,
-        reason: "session mismatch",
-      });
-      conn.end();
-    }
-  }
-}
-
 export function runRemoteCommand(environment: EnvironmentRecord, command: string): Promise<string> {
-  return withShellConnection(environment, (conn) =>
-    new Promise((resolve, reject) => {
-      const startedAt = Date.now();
-      perfLog("shell.exec.start", {
-        ...shellLogPayload(environment, environmentCacheKey(environment)),
-        mode: "raw",
-        command,
-      });
-      conn.exec(command, (error, stream) => {
-        if (error || !stream) {
-          perfLog("shell.exec.error", {
-            ...shellLogPayload(environment, environmentCacheKey(environment)),
-            mode: "raw",
-            elapsedMs: Date.now() - startedAt,
-            command,
-            message: error?.message ?? "failed to run remote command",
-          });
-          reject(error ?? new Error("failed to run remote command"));
-          return;
-        }
-        let stdout = "";
-        let stderr = "";
-        stream.on("data", (chunk: Buffer) => {
-          stdout += chunk.toString("utf8");
-        });
-        stream.stderr.on("data", (chunk: Buffer) => {
-          stderr += chunk.toString("utf8");
-        });
-        stream.on("close", (code?: number, signal?: string) => {
-          perfLog("shell.exec.close", {
-            ...shellLogPayload(environment, environmentCacheKey(environment)),
-            mode: "raw",
-            elapsedMs: Date.now() - startedAt,
-            command,
-            code: typeof code === "number" ? code : null,
-            signal: signal ?? null,
-            stdoutTail: trimLogText(stdout),
-            stderrTail: trimLogText(stderr),
-          });
-          if (stderr.trim()) {
-            reject(new Error(stderr.trim()));
-            return;
-          }
-          resolve(stdout.trim());
-        });
-      });
-    }),
-  );
+  return execSshCommand(environment, command, {
+    logLabel: "shared-shell",
+    mode: "raw",
+  }).then((result) => {
+    if (result.stderr.trim()) {
+      throw new Error(result.stderr.trim());
+    }
+    return result.stdout.trim();
+  });
 }
 
 export interface RemoteShellCommandResult {
@@ -260,87 +52,39 @@ export function runRemoteShellCommand(
     "exit 0",
   ].join("\n");
 
-  return withShellConnection(environment, (conn) =>
-    new Promise((resolve, reject) => {
-      const startedAt = Date.now();
+  return execSshCommand(environment, `bash -lc ${shellEscape(script)}`, {
+    logLabel: "shared-shell",
+    mode: "terminal",
+  }).then((result) => {
+    const combined = `${result.stdout}${result.stderr}`;
+    const cwdMatch = combined.match(new RegExp(`${cwdMarker}([^\\n]*)`));
+    const exitMatch = combined.match(new RegExp(`${exitMarker}([^\\n]*)`));
+    const cleaned = combined
+      .replace(new RegExp(`\\n?${cwdMarker}[^\\n]*\\n?`, "g"), "")
+      .replace(new RegExp(`\\n?${exitMarker}[^\\n]*\\n?`, "g"), "")
+      .trimEnd();
+    const resolvedCwd = cwdMatch?.[1]?.trim() || startDir;
+    const resolvedExitCode = Number.parseInt(exitMatch?.[1] ?? "1", 10);
+    if (!cwdMatch || !exitMatch) {
       const cacheKey = environmentCacheKey(environment);
-      perfLog("shell.exec.start", {
-        ...shellLogPayload(environment, cacheKey),
-        mode: "terminal",
+      perfLog("shell.exec.parseWarning", {
+        cacheKey,
         command,
+        combinedTail: trimLogText(combined),
+        cwdMarkerFound: Boolean(cwdMatch),
+        environmentId: environment.id,
+        exitMarkerFound: Boolean(exitMatch),
+        hostAlias: environment.hostAlias,
         requestedCwd: cwd ?? null,
         startDir,
       });
-      conn.exec(`bash -lc ${shellEscape(script)}`, (error, stream) => {
-        if (error || !stream) {
-          perfLog("shell.exec.error", {
-            ...shellLogPayload(environment, cacheKey),
-            mode: "terminal",
-            elapsedMs: Date.now() - startedAt,
-            command,
-            requestedCwd: cwd ?? null,
-            startDir,
-            message: error?.message ?? "failed to run remote shell command",
-          });
-          reject(error ?? new Error("failed to run remote shell command"));
-          return;
-        }
-        let stdout = "";
-        let stderr = "";
-        stream.on("data", (chunk: Buffer) => {
-          stdout += chunk.toString("utf8");
-        });
-        stream.stderr.on("data", (chunk: Buffer) => {
-          stderr += chunk.toString("utf8");
-        });
-        stream.on("close", (code?: number, signal?: string) => {
-          const combined = `${stdout}${stderr}`;
-          const cwdMatch = combined.match(new RegExp(`${cwdMarker}([^\\n]*)`));
-          const exitMatch = combined.match(new RegExp(`${exitMarker}([^\\n]*)`));
-          const cleaned = combined
-            .replace(new RegExp(`\\n?${cwdMarker}[^\\n]*\\n?`, "g"), "")
-            .replace(new RegExp(`\\n?${exitMarker}[^\\n]*\\n?`, "g"), "")
-            .trimEnd();
-          const resolvedCwd = cwdMatch?.[1]?.trim() || startDir;
-          const resolvedExitCode = Number.parseInt(exitMatch?.[1] ?? "1", 10);
-          perfLog("shell.exec.close", {
-            ...shellLogPayload(environment, cacheKey),
-            mode: "terminal",
-            elapsedMs: Date.now() - startedAt,
-            command,
-            requestedCwd: cwd ?? null,
-            startDir,
-            resolvedCwd,
-            parsedExitCode: resolvedExitCode,
-            code: typeof code === "number" ? code : null,
-            signal: signal ?? null,
-            cwdMarkerFound: Boolean(cwdMatch),
-            exitMarkerFound: Boolean(exitMatch),
-            stdoutTail: trimLogText(stdout),
-            stderrTail: trimLogText(stderr),
-            combinedTail: trimLogText(combined),
-          });
-          if (!cwdMatch || !exitMatch) {
-            perfLog("shell.exec.parseWarning", {
-              ...shellLogPayload(environment, cacheKey),
-              mode: "terminal",
-              command,
-              requestedCwd: cwd ?? null,
-              startDir,
-              cwdMarkerFound: Boolean(cwdMatch),
-              exitMarkerFound: Boolean(exitMatch),
-              combinedTail: trimLogText(combined),
-            });
-          }
-          resolve({
-            output: cleaned,
-            cwd: resolvedCwd,
-            exitCode: resolvedExitCode,
-          });
-        });
-      });
-    }),
-  );
+    }
+    return {
+      output: cleaned,
+      cwd: resolvedCwd,
+      exitCode: resolvedExitCode,
+    };
+  });
 }
 
 function parentDir(path: string): string {

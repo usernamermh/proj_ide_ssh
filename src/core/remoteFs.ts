@@ -1,5 +1,6 @@
-import { Client, FileEntry, SFTPWrapper } from "ssh2";
+import { FileEntry, SFTPWrapper } from "ssh2";
 import { perfLog } from "./perfLog";
+import { acquireSshLease, environmentCacheKey, execSshCommand, releaseSshLease, SshLease, trimLogText } from "./sshSessionPool";
 import { EnvironmentRecord, RemoteFileMetadata, RemoteFileWriteResult, RemoteTextFile } from "./types";
 
 export interface RemoteDirectoryEntry {
@@ -7,19 +8,33 @@ export interface RemoteDirectoryEntry {
   path: string;
   isDirectory: boolean;
   size: number;
+  childEntryCount?: number | null;
+  detailsLoaded?: boolean;
+}
+
+export interface ListRemoteDirectoryOptions {
+  includeFileSizes?: boolean;
+  includeChildDirCounts?: boolean;
+  childDirCountLimit?: number;
 }
 
 interface SftpSession {
-  conn: Client;
+  lease: SshLease;
   sftp: SFTPWrapper;
   idleTimer?: NodeJS.Timeout;
+  createdAt: number;
+  lastUsedAt: number;
 }
 
 const SFTP_IDLE_TIMEOUT_MS = Number.parseInt(process.env.REMOTE_IDE_SFTP_IDLE_TIMEOUT_MS ?? "900000", 10);
+const REMOTE_TEXT_FAST_PATH_MAX_BYTES = Number.parseInt(
+  process.env.REMOTE_IDE_REMOTE_TEXT_FAST_PATH_MAX_BYTES ?? "1048576",
+  10,
+);
 const sftpSessionCache = new Map<string, Promise<SftpSession>>();
 
-function environmentCacheKey(environment: EnvironmentRecord): string {
-  return `${environment.user}@${environment.hostName}:${environment.port}`;
+function shellEscape(value: string): string {
+  return `'${value.replace(/'/g, `'\\''`)}'`;
 }
 
 function disposeCachedSession(cacheKey: string, session: SftpSession): void {
@@ -31,23 +46,27 @@ function disposeCachedSession(cacheKey: string, session: SftpSession): void {
   perfLog("remoteFs.connectSftp.idleDispose", {
     cacheKey,
     idleTimeoutMs: SFTP_IDLE_TIMEOUT_MS,
+    lifetimeMs: Date.now() - session.createdAt,
   });
-  session.conn.end();
 }
 
-function scheduleSessionDisposal(cacheKey: string, session: SftpSession): void {
+function scheduleSessionDisposal(environment: EnvironmentRecord, cacheKey: string, session: SftpSession): void {
   if (session.idleTimer) {
     clearTimeout(session.idleTimer);
   }
   session.idleTimer = setTimeout(() => {
     disposeCachedSession(cacheKey, session);
+    void releaseSshLease(environment, session.lease, {
+      idleTimeoutMs: SFTP_IDLE_TIMEOUT_MS,
+      logLabel: "shared-sftp",
+    });
   }, SFTP_IDLE_TIMEOUT_MS);
 }
 
-function connectSftp(environment: EnvironmentRecord, timeoutMs = 8000): Promise<{
-  conn: Client;
-  sftp: SFTPWrapper;
-}> {
+async function connectSftp(
+  environment: EnvironmentRecord,
+  timeoutMs = 8000,
+): Promise<{ lease: SshLease; sftp: SFTPWrapper }> {
   const cacheKey = environmentCacheKey(environment);
   const cached = sftpSessionCache.get(cacheKey);
   if (cached) {
@@ -56,14 +75,17 @@ function connectSftp(environment: EnvironmentRecord, timeoutMs = 8000): Promise<
         clearTimeout(session.idleTimer);
         session.idleTimer = undefined;
       }
+      const idleForMs = Date.now() - session.lastUsedAt;
+      session.lastUsedAt = Date.now();
       perfLog("remoteFs.connectSftp.reuse", {
         hostAlias: environment.hostAlias,
         hostName: environment.hostName,
+        idleForMs,
         port: environment.port,
         user: environment.user,
       });
       return {
-        conn: session.conn,
+        lease: session.lease,
         sftp: session.sftp,
       };
     });
@@ -71,11 +93,17 @@ function connectSftp(environment: EnvironmentRecord, timeoutMs = 8000): Promise<
 
   const pending = new Promise<SftpSession>((resolve, reject) => {
     const startedAt = Date.now();
-    const conn = new Client();
-    conn
-      .on("ready", () => {
-        conn.sftp((error, sftp) => {
-          if (error || !sftp) {
+    void (async () => {
+      let lease: SshLease | null = null;
+      try {
+        lease = await acquireSshLease(environment, {
+          idleTimeoutMs: SFTP_IDLE_TIMEOUT_MS,
+          logLabel: "shared-sftp",
+          readyTimeoutMs: timeoutMs,
+        });
+        lease.conn.sftp((error, sftp) => {
+          if (error || !sftp || !lease) {
+            sftpSessionCache.delete(cacheKey);
             perfLog("remoteFs.connectSftp.error", {
               hostAlias: environment.hostAlias,
               hostName: environment.hostName,
@@ -85,20 +113,21 @@ function connectSftp(environment: EnvironmentRecord, timeoutMs = 8000): Promise<
               stage: "sftp",
               message: error?.message ?? "failed to initialize sftp",
             });
-            conn.end();
+            if (lease) {
+              void releaseSshLease(environment, lease, {
+                idleTimeoutMs: SFTP_IDLE_TIMEOUT_MS,
+                logLabel: "shared-sftp",
+              });
+            }
             reject(error ?? new Error("failed to initialize sftp"));
             return;
           }
-          const session: SftpSession = { conn, sftp };
-          conn.on("close", () => {
-            sftpSessionCache.delete(cacheKey);
-            perfLog("remoteFs.connectSftp.closed", {
-              hostAlias: environment.hostAlias,
-              hostName: environment.hostName,
-              port: environment.port,
-              user: environment.user,
-            });
-          });
+          const session: SftpSession = {
+            lease,
+            sftp,
+            createdAt: Date.now(),
+            lastUsedAt: Date.now(),
+          };
           perfLog("remoteFs.connectSftp", {
             hostAlias: environment.hostAlias,
             hostName: environment.hostName,
@@ -108,8 +137,7 @@ function connectSftp(environment: EnvironmentRecord, timeoutMs = 8000): Promise<
           });
           resolve(session);
         });
-      })
-      .on("error", (error: Error) => {
+      } catch (error) {
         sftpSessionCache.delete(cacheKey);
         perfLog("remoteFs.connectSftp.error", {
           hostAlias: environment.hostAlias,
@@ -118,24 +146,16 @@ function connectSftp(environment: EnvironmentRecord, timeoutMs = 8000): Promise<
           user: environment.user,
           elapsedMs: Date.now() - startedAt,
           stage: "connect",
-          message: error.message,
+          message: error instanceof Error ? error.message : String(error),
         });
         reject(error);
-      })
-      .connect({
-        host: environment.hostName,
-        port: environment.port,
-        username: environment.user,
-        password: environment.importedPassword || undefined,
-        readyTimeout: timeoutMs,
-        tryKeyboard: Boolean(environment.importedPassword),
-        keepaliveInterval: 5000,
-        keepaliveCountMax: 3,
-      });
+      }
+    })();
   });
+
   sftpSessionCache.set(cacheKey, pending);
   return pending.then((session) => ({
-    conn: session.conn,
+    lease: session.lease,
     sftp: session.sftp,
   }));
 }
@@ -154,24 +174,251 @@ function joinRemotePath(parent: string, name: string): string {
   return `${parent.replace(/\/+$/, "")}/${name}`;
 }
 
-function mapFileEntry(basePath: string, entry: FileEntry): RemoteDirectoryEntry {
+function mapFileEntry(basePath: string, entry: FileEntry, options: ListRemoteDirectoryOptions = {}): RemoteDirectoryEntry {
   const mode = entry.attrs.mode ?? 0;
   const isDirectory = (mode & 0o040000) === 0o040000;
+  const includeFileSizes = options.includeFileSizes ?? false;
   return {
     name: entry.filename,
     path: joinRemotePath(basePath, entry.filename),
     isDirectory,
-    size: entry.attrs.size,
+    size: includeFileSizes ? entry.attrs.size : 0,
+    childEntryCount: null,
+    detailsLoaded: includeFileSizes,
   };
+}
+
+async function finalizeSftpUse(
+  environment: EnvironmentRecord,
+  lease: SshLease,
+): Promise<void> {
+  const cacheKey = environmentCacheKey(environment);
+  const session = await sftpSessionCache.get(cacheKey);
+  if (session?.lease.conn === lease.conn) {
+    scheduleSessionDisposal(environment, cacheKey, session);
+  } else {
+    await releaseSshLease(environment, lease, {
+      idleTimeoutMs: SFTP_IDLE_TIMEOUT_MS,
+      logLabel: "shared-sftp",
+    });
+  }
+}
+
+async function tryListRemoteDirectoryViaExec(
+  environment: EnvironmentRecord,
+  remotePath: string,
+  options: ListRemoteDirectoryOptions = {},
+): Promise<RemoteDirectoryEntry[] | null> {
+  const startedAt = Date.now();
+  const includeFileSizes = options.includeFileSizes ?? false;
+  const includeChildDirCounts = options.includeChildDirCounts ?? false;
+  const childDirCountLimit = Math.max(1, options.childDirCountLimit ?? 100);
+  const command = [
+    "python - <<'PY'",
+    "import json",
+    "import os",
+    `path = ${shellEscape(remotePath)}`,
+    `include_file_sizes = ${includeFileSizes ? "True" : "False"}`,
+    `include_child_dir_counts = ${includeChildDirCounts ? "True" : "False"}`,
+    `child_dir_count_limit = ${childDirCountLimit}`,
+    "entries = []",
+    "with os.scandir(path) as iterator:",
+    "    for entry in iterator:",
+    "        if entry.name in ('.', '..'):",
+    "            continue",
+    "        full_path = os.path.join(path.rstrip('/'), entry.name) if path != '/' else '/' + entry.name",
+    "        try:",
+    "            is_directory = bool(entry.is_dir(follow_symlinks=False))",
+    "        except OSError:",
+    "            is_directory = False",
+    "        size = 0",
+    "        if include_file_sizes and not is_directory:",
+    "            try:",
+    "                stat_result = entry.stat(follow_symlinks=False)",
+    "                size = int(stat_result.st_size)",
+    "            except OSError:",
+    "                size = 0",
+    "        child_entry_count = None",
+    "        if include_child_dir_counts and is_directory:",
+    "            count = 0",
+    "            try:",
+    "                with os.scandir(full_path) as child_iterator:",
+    "                    for child_entry in child_iterator:",
+    "                        if child_entry.name in ('.', '..'):",
+    "                            continue",
+    "                        count += 1",
+    "                        if count > child_dir_count_limit:",
+    "                            break",
+    "                child_entry_count = count",
+    "            except OSError:",
+    "                child_entry_count = None",
+    "        entries.append({",
+    "            'name': entry.name,",
+    "            'path': full_path,",
+    "            'isDirectory': is_directory,",
+    "            'size': size,",
+    "            'childEntryCount': child_entry_count,",
+    "            'detailsLoaded': include_file_sizes,",
+    "        })",
+    "print(json.dumps(entries, ensure_ascii=False))",
+    "PY",
+  ].join("\n");
+
+  try {
+    const result = await execSshCommand(environment, command, {
+      logLabel: "shared-shell",
+      mode: "dir-list-fast",
+      readyTimeoutMs: 15000,
+    });
+    const stderr = result.stderr.trim();
+    if (stderr) {
+      perfLog("remoteFs.readdir.fastPath.error", {
+        hostAlias: environment.hostAlias,
+        remotePath,
+        elapsedMs: Date.now() - startedAt,
+        message: trimLogText(stderr),
+        stage: "stderr",
+      });
+      return null;
+    }
+    const entries = JSON.parse(result.stdout) as RemoteDirectoryEntry[];
+    perfLog("remoteFs.readdir.fastPath", {
+      hostAlias: environment.hostAlias,
+      remotePath,
+      entryCount: entries.length,
+      elapsedMs: Date.now() - startedAt,
+      includeFileSizes,
+      includeChildDirCounts,
+    });
+    return entries.sort((a, b) => {
+      if (a.isDirectory !== b.isDirectory) {
+        return a.isDirectory ? -1 : 1;
+      }
+      return a.name.localeCompare(b.name);
+    });
+  } catch (error) {
+    perfLog("remoteFs.readdir.fastPath.error", {
+      hostAlias: environment.hostAlias,
+      remotePath,
+      elapsedMs: Date.now() - startedAt,
+      message: error instanceof Error ? error.message : String(error),
+      stage: "exec",
+    });
+    return null;
+  }
+}
+
+async function tryReadRemoteTextFileViaExec(
+  environment: EnvironmentRecord,
+  remotePath: string,
+): Promise<RemoteTextFile | null> {
+  const startedAt = Date.now();
+  const command = [
+    "python - <<'PY'",
+    "import base64",
+    "import json",
+    "import os",
+    `path = ${shellEscape(remotePath)}`,
+    `limit = ${Math.max(1, REMOTE_TEXT_FAST_PATH_MAX_BYTES)}`,
+    "stat_result = os.stat(path)",
+    "header = {",
+    "    'size': int(stat_result.st_size),",
+    "    'modifiedTimeMs': int(stat_result.st_mtime * 1000),",
+    "}",
+    "if stat_result.st_size > limit:",
+    "    header['tooLarge'] = True",
+    "    print(json.dumps(header, ensure_ascii=True))",
+    "else:",
+    "    with open(path, 'rb') as handle:",
+    "        payload = handle.read()",
+    "    header['tooLarge'] = False",
+    "    print(json.dumps(header, ensure_ascii=True))",
+    "    print(base64.b64encode(payload).decode('ascii'))",
+    "PY",
+  ].join("\n");
+
+  try {
+    const result = await execSshCommand(environment, command, {
+      logLabel: "shared-shell",
+      mode: "file-read-fast",
+      readyTimeoutMs: 15000,
+    });
+    const stderr = result.stderr.trim();
+    if (stderr) {
+      perfLog("remoteFs.readFile.fastPath.error", {
+        hostAlias: environment.hostAlias,
+        remotePath,
+        elapsedMs: Date.now() - startedAt,
+        message: trimLogText(stderr),
+        stage: "stderr",
+      });
+      return null;
+    }
+
+    const stdout = result.stdout.replace(/\r\n/g, "\n");
+    const firstLineBreak = stdout.indexOf("\n");
+    const headerLine = firstLineBreak >= 0 ? stdout.slice(0, firstLineBreak) : stdout;
+    const payloadLine = firstLineBreak >= 0 ? stdout.slice(firstLineBreak + 1).trim() : "";
+    const metadata = JSON.parse(headerLine) as RemoteFileMetadata & { tooLarge?: boolean };
+    if (metadata.tooLarge) {
+      perfLog("remoteFs.readFile.fastPath.skip", {
+        hostAlias: environment.hostAlias,
+        remotePath,
+        elapsedMs: Date.now() - startedAt,
+        reason: "too_large",
+        size: metadata.size,
+      });
+      return null;
+    }
+
+    const content = Buffer.from(payloadLine, "base64").toString("utf8");
+    perfLog("remoteFs.readFile.fastPath", {
+      hostAlias: environment.hostAlias,
+      remotePath,
+      elapsedMs: Date.now() - startedAt,
+      size: metadata.size,
+    });
+    return {
+      path: remotePath,
+      content,
+      metadata: {
+        size: metadata.size,
+        modifiedTimeMs: metadata.modifiedTimeMs,
+      },
+    };
+  } catch (error) {
+    perfLog("remoteFs.readFile.fastPath.error", {
+      hostAlias: environment.hostAlias,
+      remotePath,
+      elapsedMs: Date.now() - startedAt,
+      message: error instanceof Error ? error.message : String(error),
+      stage: "exec",
+    });
+    return null;
+  }
 }
 
 export async function listRemoteDirectory(
   environment: EnvironmentRecord,
   remotePath: string,
+  options: ListRemoteDirectoryOptions = {},
 ): Promise<RemoteDirectoryEntry[]> {
   const startedAt = Date.now();
-  const cacheKey = environmentCacheKey(environment);
-  const { conn, sftp } = await connectSftp(environment);
+  const includeFileSizes = options.includeFileSizes ?? false;
+  const fastPathEntries = await tryListRemoteDirectoryViaExec(environment, remotePath, options);
+  if (fastPathEntries) {
+    perfLog("remoteFs.readdir", {
+      hostAlias: environment.hostAlias,
+      remotePath,
+      entryCount: fastPathEntries.length,
+      readdirElapsedMs: Date.now() - startedAt,
+      totalElapsedMs: Date.now() - startedAt,
+      via: "exec",
+      includeFileSizes,
+    });
+    return fastPathEntries;
+  }
+  const { lease, sftp } = await connectSftp(environment);
   try {
     const readdirStartedAt = Date.now();
     const entries = await new Promise<FileEntry[]>((resolve, reject) => {
@@ -189,11 +436,13 @@ export async function listRemoteDirectory(
       entryCount: entries.length,
       readdirElapsedMs: Date.now() - readdirStartedAt,
       totalElapsedMs: Date.now() - startedAt,
+      via: "sftp",
+      includeFileSizes,
     });
 
     return entries
       .filter((entry) => entry.filename !== "." && entry.filename !== "..")
-      .map((entry) => mapFileEntry(remotePath, entry))
+      .map((entry) => mapFileEntry(remotePath, entry, options))
       .sort((a, b) => {
         if (a.isDirectory !== b.isDirectory) {
           return a.isDirectory ? -1 : 1;
@@ -201,12 +450,7 @@ export async function listRemoteDirectory(
         return a.name.localeCompare(b.name);
       });
   } finally {
-    const session = await sftpSessionCache.get(cacheKey);
-    if (session?.conn === conn) {
-      scheduleSessionDisposal(cacheKey, session);
-    } else {
-      conn.end();
-    }
+    await finalizeSftpUse(environment, lease);
   }
 }
 
@@ -215,8 +459,20 @@ export async function readRemoteTextFile(
   remotePath: string,
 ): Promise<RemoteTextFile> {
   const startedAt = Date.now();
-  const cacheKey = environmentCacheKey(environment);
-  const { conn, sftp } = await connectSftp(environment);
+  const fastPathResult = await tryReadRemoteTextFileViaExec(environment, remotePath);
+  if (fastPathResult) {
+    perfLog("remoteFs.readFile", {
+      hostAlias: environment.hostAlias,
+      remotePath,
+      size: fastPathResult.metadata.size,
+      statElapsedMs: 0,
+      readElapsedMs: Date.now() - startedAt,
+      totalElapsedMs: Date.now() - startedAt,
+      via: "exec",
+    });
+    return fastPathResult;
+  }
+  const { lease, sftp } = await connectSftp(environment);
   try {
     const statStartedAt = Date.now();
     const metadata = await statRemotePath(environment, remotePath, sftp);
@@ -238,6 +494,7 @@ export async function readRemoteTextFile(
       statElapsedMs,
       readElapsedMs: Date.now() - readStartedAt,
       totalElapsedMs: Date.now() - startedAt,
+      via: "sftp",
     });
 
     return {
@@ -246,12 +503,7 @@ export async function readRemoteTextFile(
       metadata,
     };
   } finally {
-    const session = await sftpSessionCache.get(cacheKey);
-    if (session?.conn === conn) {
-      scheduleSessionDisposal(cacheKey, session);
-    } else {
-      conn.end();
-    }
+    await finalizeSftpUse(environment, lease);
   }
 }
 
@@ -262,7 +514,7 @@ async function statRemotePath(
 ): Promise<RemoteFileMetadata> {
   const scoped = existingSftp ? null : await connectSftp(environment);
   const sftp = existingSftp ?? scoped?.sftp;
-  const conn = scoped?.conn ?? null;
+  const lease = scoped?.lease ?? null;
   try {
     const attrs = await new Promise<{ size?: number; mtime?: number }>((resolve, reject) => {
       sftp!.stat(remotePath, (error, stats) => {
@@ -275,7 +527,9 @@ async function statRemotePath(
     });
     return attrsToMetadata(attrs);
   } finally {
-    conn?.end();
+    if (lease) {
+      await finalizeSftpUse(environment, lease);
+    }
   }
 }
 
@@ -291,8 +545,7 @@ export async function writeRemoteTextFile(
   remotePath: string,
   content: string,
 ): Promise<RemoteFileWriteResult> {
-  const cacheKey = environmentCacheKey(environment);
-  const { conn, sftp } = await connectSftp(environment);
+  const { lease, sftp } = await connectSftp(environment);
   try {
     const bytesWritten = Buffer.byteLength(content, "utf8");
     await new Promise<void>((resolve, reject) => {
@@ -311,22 +564,15 @@ export async function writeRemoteTextFile(
       modifiedTimeMs: (await statRemotePath(environment, remotePath, sftp)).modifiedTimeMs,
     };
   } finally {
-    const session = await sftpSessionCache.get(cacheKey);
-    if (session?.conn === conn) {
-      scheduleSessionDisposal(cacheKey, session);
-    } else {
-      conn.end();
-    }
+    await finalizeSftpUse(environment, lease);
   }
 }
 
-// 添加文件删除功能
 export async function deleteRemoteFile(
   environment: EnvironmentRecord,
   remotePath: string,
 ): Promise<void> {
-  const cacheKey = environmentCacheKey(environment);
-  const { conn, sftp } = await connectSftp(environment);
+  const { lease, sftp } = await connectSftp(environment);
   try {
     await new Promise<void>((resolve, reject) => {
       sftp.unlink(remotePath, (error) => {
@@ -342,22 +588,15 @@ export async function deleteRemoteFile(
       remotePath,
     });
   } finally {
-    const session = await sftpSessionCache.get(cacheKey);
-    if (session?.conn === conn) {
-      scheduleSessionDisposal(cacheKey, session);
-    } else {
-      conn.end();
-    }
+    await finalizeSftpUse(environment, lease);
   }
 }
 
-// 添加目录删除功能
 export async function deleteRemoteDirectory(
   environment: EnvironmentRecord,
   remotePath: string,
 ): Promise<void> {
-  const cacheKey = environmentCacheKey(environment);
-  const { conn, sftp } = await connectSftp(environment);
+  const { lease, sftp } = await connectSftp(environment);
   try {
     await new Promise<void>((resolve, reject) => {
       sftp.rmdir(remotePath, (error) => {
@@ -373,22 +612,15 @@ export async function deleteRemoteDirectory(
       remotePath,
     });
   } finally {
-    const session = await sftpSessionCache.get(cacheKey);
-    if (session?.conn === conn) {
-      scheduleSessionDisposal(cacheKey, session);
-    } else {
-      conn.end();
-    }
+    await finalizeSftpUse(environment, lease);
   }
 }
 
-// 添加创建目录功能
 export async function createRemoteDirectory(
   environment: EnvironmentRecord,
   remotePath: string,
 ): Promise<void> {
-  const cacheKey = environmentCacheKey(environment);
-  const { conn, sftp } = await connectSftp(environment);
+  const { lease, sftp } = await connectSftp(environment);
   try {
     await new Promise<void>((resolve, reject) => {
       sftp.mkdir(remotePath, (error) => {
@@ -404,22 +636,15 @@ export async function createRemoteDirectory(
       remotePath,
     });
   } finally {
-    const session = await sftpSessionCache.get(cacheKey);
-    if (session?.conn === conn) {
-      scheduleSessionDisposal(cacheKey, session);
-    } else {
-      conn.end();
-    }
+    await finalizeSftpUse(environment, lease);
   }
 }
 
-// 添加检查路径是否存在
 export async function remotePathExists(
   environment: EnvironmentRecord,
   remotePath: string,
 ): Promise<boolean> {
-  const cacheKey = environmentCacheKey(environment);
-  const { conn, sftp } = await connectSftp(environment);
+  const { lease, sftp } = await connectSftp(environment);
   try {
     const exists = await new Promise<boolean>((resolve, reject) => {
       sftp.stat(remotePath, (error) => {
@@ -436,11 +661,6 @@ export async function remotePathExists(
     });
     return exists;
   } finally {
-    const session = await sftpSessionCache.get(cacheKey);
-    if (session?.conn === conn) {
-      scheduleSessionDisposal(cacheKey, session);
-    } else {
-      conn.end();
-    }
+    await finalizeSftpUse(environment, lease);
   }
 }

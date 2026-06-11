@@ -148,6 +148,8 @@ export interface FileListResponse {
     path: string;
     isDirectory: boolean;
     size: number;
+    childEntryCount?: number | null;
+    detailsLoaded?: boolean;
   }>;
 }
 

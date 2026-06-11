@@ -1467,9 +1467,13 @@
         currentLspStatus: null,
         lastIntelBackend: null,
         lspStatusPoller: null,
+        lspStatusRequest: null,
+        lspStatusLastAt: 0,
         lspRecoveryInFlight: false,
         lspAutoRecoveryDisabled: false,
         lspRecoveryAttempts: [],
+        lspOpenCache: new Map(),
+        lspOpenInflight: new Map(),
         conflictState: null,
         envSearchQuery: "",
         envProbeStatus: new Map(),
@@ -1857,7 +1861,14 @@
           renderEnvironments();
         } catch (error) {
           terminal.connected = false;
-          terminal.output.push(String(error));
+          const message = String(error);
+          terminal.output.push(message);
+          writePerfLog("terminal.exec.error", {
+            command,
+            cwd: terminal.cwd,
+            environmentId: state.selectedId,
+            message,
+          });
           renderEnvironments();
         } finally {
           terminal.running = false;
@@ -2108,8 +2119,49 @@
         }
       }
 
+      function delay(ms) {
+        return new Promise((resolve) => window.setTimeout(resolve, ms));
+      }
+
+      function isRetriableFetchError(error) {
+        return error instanceof TypeError;
+      }
+
+      async function fetchWithLocalRetry(url, options = {}) {
+        const method = (options.method || "GET").toUpperCase();
+        const maxAttempts = method === "GET" ? 2 : 1;
+        let lastError = null;
+        for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+          try {
+            return await fetch(url, options);
+          } catch (error) {
+            lastError = error;
+            writePerfLog("client.fetch.error", {
+              attempt,
+              maxAttempts,
+              method,
+              message: String(error),
+              url,
+            });
+            if (attempt >= maxAttempts || !isRetriableFetchError(error)) {
+              break;
+            }
+            await delay(250 * attempt);
+          }
+        }
+        throw lastError;
+      }
+
       async function getJson(url, options) {
-        const response = await fetch(url, options);
+        let response;
+        try {
+          response = await fetchWithLocalRetry(url, options);
+        } catch (error) {
+          if (isRetriableFetchError(error)) {
+            throw new Error(`Local API unavailable: ${String(error)}`);
+          }
+          throw error;
+        }
         if (!response.ok) {
           const text = await response.text();
           let payload = null;
@@ -2571,81 +2623,181 @@
         }
       }
 
+      function buildLspContentFingerprint(content) {
+        const text = String(content ?? "");
+        return `${text.length}:${text.slice(0, 160)}:${text.slice(Math.max(0, text.length - 96))}`;
+      }
+
       async function openDocumentInLsp(path, content, options = {}) {
-        try {
-          return await postJson(`/api/environments/${encodeURIComponent(state.selectedId)}/lsp/open`, {
-            path,
-            content,
-            languageId: guessLanguage(path),
-          });
-        } catch (error) {
-          if (!options.allowRecovery || !isRecoverableLspApiError(error)) {
-            throw error;
+        if (!state.selectedId) {
+          return null;
+        }
+        const fingerprint = buildLspContentFingerprint(content);
+        const cachedFingerprint = state.lspOpenCache.get(path);
+        const inflight = state.lspOpenInflight.get(path);
+        if (!options.force && cachedFingerprint === fingerprint) {
+          return {
+            status: state.currentLspStatus,
+            diagnostics: state.currentFilePath === path ? state.currentDiagnostics : [],
+            skipped: true,
+          };
+        }
+        if (!options.force && inflight?.fingerprint === fingerprint) {
+          return inflight.promise;
+        }
+        const request = (async () => {
+          try {
+            return await postJson(`/api/environments/${encodeURIComponent(state.selectedId)}/lsp/open`, {
+              path,
+              content,
+              languageId: guessLanguage(path),
+            });
+          } catch (error) {
+            if (!options.allowRecovery || !isRecoverableLspApiError(error)) {
+              throw error;
+            }
+            await bootstrapLsp({ quiet: true, recovery: true });
+            return postJson(`/api/environments/${encodeURIComponent(state.selectedId)}/lsp/open`, {
+              path,
+              content,
+              languageId: guessLanguage(path),
+            });
           }
-          await bootstrapLsp({ quiet: true, recovery: true });
-          return postJson(`/api/environments/${encodeURIComponent(state.selectedId)}/lsp/open`, {
-            path,
-            content,
-            languageId: guessLanguage(path),
-          });
+        })();
+        state.lspOpenInflight.set(path, { fingerprint, promise: request });
+        try {
+          const payload = await request;
+          state.lspOpenCache.set(path, fingerprint);
+          return payload;
+        } finally {
+          const currentInflight = state.lspOpenInflight.get(path);
+          if (currentInflight?.promise === request) {
+            state.lspOpenInflight.delete(path);
+          }
         }
       }
 
-      async function refreshLspStatus() {
+      async function ensureDocumentOpenInLsp(path, content, options = {}) {
+        const lspSyncStartedAt = performance.now();
+        try {
+          const lspOpen = await openDocumentInLsp(path, content, options);
+          if (lspOpen?.status?.workspacePath) {
+            state.workspaceRoots.set(path, lspOpen.status.workspacePath);
+          }
+          if (lspOpen?.status) {
+            state.currentLspStatus = lspOpen.status;
+          }
+          if (!lspOpen?.skipped) {
+            state.lastIntelBackend = "pyright";
+          }
+          updateEditorMeta(path);
+          if (Array.isArray(lspOpen?.diagnostics)) {
+            setCurrentDiagnostics(path, lspOpen.diagnostics);
+          }
+          if (options.scheduleDiagnostics !== false) {
+            scheduleDiagnostics(path, options.diagnosticsDelay ?? 500);
+          }
+          if (state.appStatus) {
+            renderStatusPills(state.appStatus);
+          } else {
+            renderActiveEnvironmentSummary();
+          }
+          writePerfLog("file.open.lspSync", {
+            environmentId: state.selectedId,
+            path,
+            workspacePath: lspOpen?.status?.workspacePath || "",
+            elapsedMs: Math.round(performance.now() - lspSyncStartedAt),
+            skipped: Boolean(lspOpen?.skipped),
+          });
+          return lspOpen;
+        } catch (error) {
+          updateEditorMeta(path);
+          writePerfLog("file.open.lspSync.error", {
+            environmentId: state.selectedId,
+            path,
+            elapsedMs: Math.round(performance.now() - lspSyncStartedAt),
+            message: String(error),
+          });
+          log("Opened file, but remote LSP sync lagged behind", {
+            path,
+            message: String(error),
+          });
+          return null;
+        }
+      }
+
+      async function refreshLspStatus(options = {}) {
         if (!state.selectedId) {
           state.currentLspStatus = null;
           return;
         }
+        const now = Date.now();
+        if (!options.force) {
+          if (state.lspStatusRequest) {
+            return state.lspStatusRequest;
+          }
+          if (state.lspStatusLastAt && now - state.lspStatusLastAt < 1000) {
+            return state.currentLspStatus;
+          }
+        }
         const query = new URLSearchParams();
         if (state.currentFilePath) {
-          query.set("path", state.currentFilePath);
           const workspaceRoot = state.workspaceRoots.get(state.currentFilePath);
           if (workspaceRoot) {
+            query.set("path", state.currentFilePath);
             query.set("workspacePath", workspaceRoot);
           }
         }
         const suffix = query.toString() ? `?${query.toString()}` : "";
-        try {
-          const payload = await getJson(
-            `/api/environments/${encodeURIComponent(state.selectedId)}/lsp/status${suffix}`,
-          );
-          state.currentLspStatus = payload.status || null;
-          if (payload.status?.connected && payload.status?.initialized) {
-            state.lspRecoveryInFlight = false;
-          }
-          if (!state.lastIntelBackend && payload.status?.initialized) {
-            state.lastIntelBackend = "pyright";
-          }
-          if (state.currentFilePath && Array.isArray(payload.diagnostics)) {
-            setCurrentDiagnostics(state.currentFilePath, payload.diagnostics);
-          } else {
+        const request = (async () => {
+          try {
+            const payload = await getJson(
+              `/api/environments/${encodeURIComponent(state.selectedId)}/lsp/status${suffix}`,
+            );
+            state.currentLspStatus = payload.status || null;
+            if (payload.status?.connected && payload.status?.initialized) {
+              state.lspRecoveryInFlight = false;
+            }
+            if (!state.lastIntelBackend && payload.status?.initialized) {
+              state.lastIntelBackend = "pyright";
+            }
+            if (state.currentFilePath && Array.isArray(payload.diagnostics)) {
+              setCurrentDiagnostics(state.currentFilePath, payload.diagnostics);
+            } else {
+              renderDiagnostics();
+            }
+            if (
+              state.selectedId &&
+              state.currentFilePath &&
+              !state.lspRecoveryInFlight &&
+              payload.status &&
+              (!payload.status.connected || !payload.status.initialized)
+            ) {
+              void autoRecoverLsp();
+            }
+          } catch (error) {
+            state.currentLspStatus = {
+              connected: false,
+              initialized: false,
+              lastError: String(error),
+            };
             renderDiagnostics();
+            if (state.selectedId && state.currentFilePath && !state.lspRecoveryInFlight) {
+              void autoRecoverLsp();
+            }
+          } finally {
+            state.lspStatusLastAt = Date.now();
+            if (state.appStatus) {
+              renderStatusPills(state.appStatus);
+            } else {
+              renderActiveEnvironmentSummary();
+            }
+            state.lspStatusRequest = null;
           }
-          if (
-            state.selectedId &&
-            state.currentFilePath &&
-            !state.lspRecoveryInFlight &&
-            payload.status &&
-            (!payload.status.connected || !payload.status.initialized)
-          ) {
-            void autoRecoverLsp();
-          }
-        } catch (error) {
-          state.currentLspStatus = {
-            connected: false,
-            initialized: false,
-            lastError: String(error),
-          };
-          renderDiagnostics();
-          if (state.selectedId && state.currentFilePath && !state.lspRecoveryInFlight) {
-            void autoRecoverLsp();
-          }
-        }
-        if (state.appStatus) {
-          renderStatusPills(state.appStatus);
-        } else {
-          renderActiveEnvironmentSummary();
-        }
+          return state.currentLspStatus;
+        })();
+        state.lspStatusRequest = request;
+        return request;
       }
 
       async function autoRecoverLsp() {
@@ -2675,14 +2827,10 @@
           if (state.currentFilePath) {
             const modelState = state.models.get(state.currentFilePath);
             if (modelState) {
-              const reopen = await postJson(
-                `/api/environments/${encodeURIComponent(state.selectedId)}/lsp/open`,
-                {
-                  path: state.currentFilePath,
-                  content: modelState.model.getValue(),
-                  languageId: guessLanguage(state.currentFilePath),
-                },
-              );
+              const reopen = await openDocumentInLsp(state.currentFilePath, modelState.model.getValue(), {
+                allowRecovery: false,
+                force: true,
+              });
               state.currentLspStatus = reopen.status || state.currentLspStatus;
               state.lastIntelBackend = "pyright";
               setCurrentDiagnostics(state.currentFilePath, reopen.diagnostics || []);
@@ -2707,9 +2855,22 @@
         if (state.lspStatusPoller) {
           clearInterval(state.lspStatusPoller);
         }
+        if (document.hidden) {
+          return;
+        }
         state.lspStatusPoller = window.setInterval(() => {
+          if (document.hidden || !state.selectedId || !state.currentFilePath) {
+            return;
+          }
           void refreshLspStatus();
-        }, 5000);
+        }, 15000);
+      }
+
+      function stopLspStatusPolling() {
+        if (state.lspStatusPoller) {
+          clearInterval(state.lspStatusPoller);
+          state.lspStatusPoller = null;
+        }
       }
 
       async function restoreEnvironmentSession(env) {
@@ -2728,7 +2889,9 @@
           try {
             const position = session.cursorPositions?.[path];
             await openRemoteFile(path, {
+              background: true,
               quiet: true,
+              suppressLspOpen: true,
               line: position?.line,
               column: position?.column,
             });
@@ -2749,7 +2912,7 @@
           }
         }
         renderDiagnostics();
-        await refreshLspStatus();
+        await refreshLspStatus({ force: true });
       }
 
       async function switchEnvironment(env, options = {}) {
@@ -3074,7 +3237,11 @@
         state.currentDiagnostics = [];
         state.currentLspStatus = null;
         state.lastIntelBackend = null;
+        state.lspStatusRequest = null;
+        state.lspStatusLastAt = 0;
         state.lspRecoveryInFlight = false;
+        state.lspOpenCache.clear();
+        state.lspOpenInflight.clear();
         clearConflictState();
         if (state.editor) {
           state.editor.setModel(null);
@@ -3150,7 +3317,10 @@
         renderDiagnostics();
         state.editor.focus();
         persistSelectedEnvironmentSession();
-        void refreshLspStatus();
+        void ensureDocumentOpenInLsp(path, modelState.model.getValue(), {
+          allowRecovery: true,
+          scheduleDiagnostics: true,
+        });
       }
 
       function closeTab(path) {
@@ -3159,6 +3329,8 @@
         }
         state.openTabs = state.openTabs.filter((item) => item !== path);
         state.dirtyPaths.delete(path);
+        state.lspOpenCache.delete(path);
+        state.lspOpenInflight.delete(path);
         state.workspaceRoots.delete(path);
         state.fileMetadata.delete(path);
         state.viewStates.delete(path);
@@ -3192,7 +3364,9 @@
         }
         renderTabs();
         persistSelectedEnvironmentSession();
-        void refreshLspStatus();
+        if (!state.currentFilePath) {
+          void refreshLspStatus({ force: true });
+        }
       }
 
       function setModelMarkers(path, diagnostics) {
@@ -3217,12 +3391,18 @@
       }
 
       function scheduleDiagnostics(path, delay = 700) {
+        if (path !== state.currentFilePath) {
+          return;
+        }
         const existing = state.diagnosticsTimers.get(path);
         if (existing) {
           clearTimeout(existing);
         }
         const timer = window.setTimeout(async () => {
+          state.diagnosticsTimers.delete(path);
           if (!state.selectedId) return;
+          if (path !== state.currentFilePath) return;
+          if (!state.currentLspStatus?.connected || !state.currentLspStatus?.initialized) return;
           try {
             const payload = await getJson(
               `/api/environments/${encodeURIComponent(state.selectedId)}/lsp/diagnostics?path=${encodeURIComponent(path)}`,
@@ -3643,6 +3823,7 @@
           path,
           content,
         });
+        state.lspOpenCache.set(path, buildLspContentFingerprint(content));
         scheduleDiagnostics(path, 500);
       }
 
@@ -3705,26 +3886,28 @@
         const fileReadElapsedMs = Math.round(performance.now() - openStartedAt);
         const model = await ensureModel(path, payload.file.content);
         state.fileMetadata.set(path, payload.file.metadata || null);
-        clearConflictState();
-        rememberCurrentViewState();
-        state.editor.setModel(model);
-        state.currentFilePath = path;
         if (!state.openTabs.includes(path)) {
           state.openTabs.push(path);
         }
-        currentFileLabel.textContent = path;
-        updateEditorMeta(path);
-        renderTabs();
-        if (options.line) {
-          focusEditorLocation(options.line, options.column || 1);
-        } else {
-          const viewState = state.viewStates.get(path);
-          if (viewState) {
-            state.editor.restoreViewState(viewState);
+        if (!options.background) {
+          clearConflictState();
+          rememberCurrentViewState();
+          state.editor.setModel(model);
+          state.currentFilePath = path;
+          currentFileLabel.textContent = path;
+          updateEditorMeta(path);
+          renderTabs();
+          if (options.line) {
+            focusEditorLocation(options.line, options.column || 1);
+          } else {
+            const viewState = state.viewStates.get(path);
+            if (viewState) {
+              state.editor.restoreViewState(viewState);
+            }
           }
+          state.editor.layout();
+          renderDiagnostics();
         }
-        state.editor.layout();
-        renderDiagnostics();
         if (!options.quiet) {
           log(`Opened ${path}`, {
             ...payload.file,
@@ -3739,49 +3922,20 @@
           totalElapsedMs: Math.round(performance.now() - openStartedAt),
           quiet: Boolean(options.quiet),
         });
-        persistSelectedEnvironmentSession();
-        if (state.appStatus) {
-          renderStatusPills(state.appStatus);
-        } else {
-          renderActiveEnvironmentSummary();
-        }
-        void (async () => {
-          const lspSyncStartedAt = performance.now();
-          try {
-            const lspOpen = await openDocumentInLsp(path, payload.file.content, { allowRecovery: true });
-            if (lspOpen.status?.workspacePath) {
-              state.workspaceRoots.set(path, lspOpen.status.workspacePath);
-            }
-            state.currentLspStatus = lspOpen.status || null;
-            state.lastIntelBackend = "pyright";
-            updateEditorMeta(path);
-            setCurrentDiagnostics(path, lspOpen.diagnostics || []);
-            scheduleDiagnostics(path, 500);
-            if (state.appStatus) {
-              renderStatusPills(state.appStatus);
-            } else {
-              renderActiveEnvironmentSummary();
-            }
-            writePerfLog("file.open.lspSync", {
-              environmentId: state.selectedId,
-              path,
-              workspacePath: lspOpen.status?.workspacePath || "",
-              elapsedMs: Math.round(performance.now() - lspSyncStartedAt),
-            });
-          } catch (error) {
-            updateEditorMeta(path);
-            writePerfLog("file.open.lspSync.error", {
-              environmentId: state.selectedId,
-              path,
-              elapsedMs: Math.round(performance.now() - lspSyncStartedAt),
-              message: String(error),
-            });
-            log("Opened file, but remote LSP sync lagged behind", {
-              path,
-              message: String(error),
-            });
+        if (!options.background) {
+          persistSelectedEnvironmentSession();
+          if (state.appStatus) {
+            renderStatusPills(state.appStatus);
+          } else {
+            renderActiveEnvironmentSummary();
           }
-        })();
+        }
+        if (!options.suppressLspOpen) {
+          void ensureDocumentOpenInLsp(path, payload.file.content, {
+            allowRecovery: true,
+            scheduleDiagnostics: true,
+          });
+        }
       }
 
       async function revealRemoteLocation(location, options = {}) {
@@ -4320,6 +4474,15 @@
       // Handle resize
       window.addEventListener("resize", () => {
         applyWorkspaceGridLayout();
+      });
+
+      document.addEventListener("visibilitychange", () => {
+        if (document.hidden) {
+          stopLspStatusPolling();
+          return;
+        }
+        startLspStatusPolling();
+        void refreshLspStatus();
       });
       applyWorkspaceGridLayout();
 
