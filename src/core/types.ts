@@ -83,6 +83,12 @@ export interface RemoteTextFile {
   path: string;
   content: string;
   metadata: RemoteFileMetadata;
+  preview?: {
+    offset: number;
+    bytesRead: number;
+    nextOffset: number;
+    truncated: boolean;
+  };
 }
 
 export interface LspPosition {

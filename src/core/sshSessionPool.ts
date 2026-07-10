@@ -108,6 +108,7 @@ function scheduleDisposal(
   session.idleTimer = setTimeout(() => {
     disposeSession(environment, cacheKey, session, options);
   }, options.idleTimeoutMs);
+  session.idleTimer.unref?.();
 }
 
 async function connectSession(environment: EnvironmentRecord, options?: SshSessionOptions): Promise<SshSession> {
@@ -144,6 +145,12 @@ async function connectSession(environment: EnvironmentRecord, options?: SshSessi
   const pending = new Promise<SshSession>((resolve, reject) => {
     const startedAt = Date.now();
     const conn = new Client();
+    perfLog("ssh.session.connect.start", {
+      ...logPayload(environment, cacheKey, resolved),
+      readyTimeoutMs: resolved.readyTimeoutMs,
+      keepaliveIntervalMs: resolved.keepaliveInterval,
+      keepaliveCountMax: resolved.keepaliveCountMax,
+    });
     conn
       .on("ready", () => {
         const session: SshSession = {
@@ -207,9 +214,11 @@ export async function withSshConnection<T>(
 export async function acquireSshLease(environment: EnvironmentRecord, options?: SshSessionOptions): Promise<SshLease> {
   const resolved = buildOptions(options);
   const cacheKey = environmentCacheKey(environment);
+  const hadCachedSession = sshSessionCache.has(cacheKey);
   perfLog("ssh.connection.checkout", {
     ...logPayload(environment, cacheKey, resolved),
     cacheSize: sshSessionCache.size,
+    hadCachedSession,
   });
   const session = await connectSession(environment, resolved);
   session.refCount += 1;
@@ -218,6 +227,7 @@ export async function acquireSshLease(environment: EnvironmentRecord, options?: 
     ...logPayload(environment, cacheKey, resolved),
     ageMs: Date.now() - session.createdAt,
     refCount: session.refCount,
+    reused: hadCachedSession,
   });
   return {
     cacheKey,

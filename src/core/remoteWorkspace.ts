@@ -43,9 +43,7 @@ export function runRemoteShellCommand(
   const script = [
     `TARGET_DIR=${shellEscape(startDir)}`,
     `if [ -d "$TARGET_DIR" ]; then cd "$TARGET_DIR"; fi`,
-    `{`,
     command,
-    `}`,
     `CODE=$?`,
     `printf '\\n${cwdMarker}\\n%s\\n' "$PWD"`,
     `printf '${exitMarker}\\n%s\\n' "$CODE"`,

@@ -1,8 +1,10 @@
 ﻿import express from "express";
 import { createHash } from "node:crypto";
 import { readFileSync, existsSync } from "node:fs";
+import { createServer } from "node:http";
 import { join } from "node:path";
 import { dirname as posixDirname, isAbsolute as isAbsolutePosix, normalize as normalizePosix, resolve as resolvePosix } from "node:path/posix";
+import { WebSocketServer, WebSocket } from "ws";
 import {
   DEFAULT_REGISTRY_PATH,
   loadEnvironmentRegistry,
@@ -28,8 +30,46 @@ import { parseSshConfigFile, validateSshConfigPath, getHostFromSshConfig, listHo
 import { getPerfLogPath, perfLog, clearPerfLog, getRecentPerfLog } from "./core/perfLog";
 import { EnvironmentRecord, EnvironmentSessionState } from "./core/types";
 import { detectPythonWorkspaceRoot, extractPythonImportRoots, runRemoteCommand, runRemoteShellCommand } from "./core/remoteWorkspace";
+import {
+  changeLspDocumentViaRemoteAgent,
+  closeTerminalViaRemoteAgent,
+  completionViaRemoteAgent,
+  createTerminalViaRemoteAgent,
+  closeDirectoryWatchViaRemoteAgent,
+  definitionViaRemoteAgent,
+  disconnectLspViaRemoteAgent,
+  disposeAllRemoteAgents,
+  execTerminalViaRemoteAgent,
+  ensureLspViaRemoteAgent,
+  getAgentEventCursorViaRemoteAgent,
+  getLocalRemoteAgentStats,
+  getRemoteAgentHealth,
+  getRemoteAgentLogLevel,
+  getRemoteAgentStats,
+  getLspDiagnosticsViaRemoteAgent,
+  getLspStatusViaRemoteAgent,
+  hoverViaRemoteAgent,
+  isRemoteAgentEnabled,
+  isRemoteAgentLspEnabled,
+  isRemoteAgentTerminalEnabled,
+  openLspDocumentViaRemoteAgent,
+  pingRemoteAgent,
+  readAgentEventsViaRemoteAgent,
+  readTerminalViaRemoteAgent,
+  resizeTerminalViaRemoteAgent,
+  resetLspViaRemoteAgent,
+  setRemoteAgentLogLevel,
+  saveLspDocumentViaRemoteAgent,
+  shutdownRemoteAgent,
+  subscribeTerminalViaRemoteAgent,
+  watchDirectoryViaRemoteAgent,
+  writeTerminalDataViaRemoteAgent,
+  writeTerminalInputViaRemoteAgent,
+} from "./core/remoteAgent";
 
 const app = express();
+const httpServer = createServer(app);
+const terminalSocketServer = new WebSocketServer({ noServer: true });
 const port = Number.parseInt(process.env.PORT ?? "3060", 10);
 const defaultConfigPath = process.env.SSH_CONFIG_PATH ?? "C:\\Users\\YZS\\.ssh\\config_common.txt";
 const sftpIdleTimeoutMs = Number.parseInt(process.env.REMOTE_IDE_SFTP_IDLE_TIMEOUT_MS ?? "900000", 10);
@@ -54,9 +94,18 @@ const childDirectoryPrefetchCandidateLimit = Number.parseInt(
   process.env.REMOTE_IDE_CHILD_DIRECTORY_PREFETCH_CANDIDATE_LIMIT ?? "4",
   10,
 );
+const directoryPageSize = Number.parseInt(
+  process.env.REMOTE_IDE_DIRECTORY_PAGE_SIZE ?? "200",
+  10,
+);
+const directoryHotCacheTtlMs = Number.parseInt(
+  process.env.REMOTE_IDE_DIRECTORY_HOT_CACHE_TTL_MS ?? "120000",
+  10,
+);
 const LSP_HOVER_TIMEOUT_MS = 5000;
 const LSP_DEFINITION_TIMEOUT_MS = 8000;
 const LSP_COMPLETION_TIMEOUT_MS = 3500;
+const LARGE_FILE_PREVIEW_BYTES = Number.parseInt(process.env.REMOTE_IDE_LARGE_FILE_PREVIEW_BYTES ?? "524288", 10);
 const lspSessions = new RemoteLspSessionManager();
 const definitionCache = new Map<
   string,
@@ -67,7 +116,7 @@ const definitionCache = new Map<
       range: { start: { line: number; character: number }; end: { line: number; character: number } };
       path: string;
     }>;
-    backend: "jedi" | "pyright";
+    backend: "agent" | "jedi" | "pyright";
   }
 >();
 
@@ -98,10 +147,16 @@ const directoryCache = new Map<
   string,
   {
     fetchedAt: number;
+    lastAccessedAt: number;
+    hotUntilAt: number;
     entries: Awaited<ReturnType<typeof listRemoteDirectory>>["entries"];
     childDirCountsComplete: boolean;
   }
 >();
+
+type DirectoryListingResult = Awaited<ReturnType<typeof listRemoteDirectory>>;
+type DirectoryEntries = DirectoryListingResult["entries"];
+type DirectoryEntry = DirectoryEntries[number];
 
 function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
   return new Promise<T>((resolve, reject) => {
@@ -173,7 +228,7 @@ function rememberDefinitionCache(
       range: { start: { line: number; character: number }; end: { line: number; character: number } };
       path: string;
     }>;
-    backend: "jedi" | "pyright";
+    backend: "agent" | "jedi" | "pyright";
   },
 ): void {
   if (definitionCache.has(key)) {
@@ -200,31 +255,181 @@ function defaultLspStatus(workspacePath = ""): Record<string, unknown> {
   };
 }
 
+function buildOfflineAgentSnapshot(selected: EnvironmentRecord, message: string) {
+  const nowMs = Date.now();
+  return {
+    ok: true,
+    environmentId: selected.id,
+    hostAlias: selected.hostAlias,
+    health: {
+      ok: false,
+      status: "offline",
+      protocolVersion: "unknown",
+      agentSessionId: "offline",
+      logLevel: "info",
+      nowMs,
+      startedAtMs: nowMs,
+      uptimeMs: 0,
+      terminalSessionCount: 0,
+      lspSessionCount: 0,
+      watchSessionCount: 0,
+      recentErrors: [message],
+    },
+    stats: {
+      ok: false,
+      status: "offline",
+      protocolVersion: "unknown",
+      agentSessionId: "offline",
+      logLevel: "info",
+      nowMs,
+      startedAtMs: nowMs,
+      uptimeMs: 0,
+      terminalSessionCount: 0,
+      lspSessionCount: 0,
+      watchSessionCount: 0,
+      recentErrors: [message],
+      terminalSessions: [],
+      lspSessions: [],
+    },
+  };
+}
+
+async function resolveLspEnvironmentTarget(
+  selected: EnvironmentRecord,
+  remotePath: string,
+  workspacePathHint: string,
+): Promise<EnvironmentRecord> {
+  if (workspacePathHint) {
+    return {
+      ...selected,
+      id: `${selected.id}::workspace::${workspacePathHint}`,
+      defaultWorkspacePath: workspacePathHint,
+    };
+  }
+  if (remotePath) {
+    return resolveProjectEnvironment(selected, remotePath);
+  }
+  return selected;
+}
+
+function isPythonRemotePath(remotePath: string, languageId = ""): boolean {
+  return languageId === "python" || remotePath.toLowerCase().endsWith(".py");
+}
+
+async function getLspSnapshot(
+  selected: EnvironmentRecord,
+  remotePath: string,
+  workspacePathHint: string,
+): Promise<{
+  ok: true;
+  status: unknown;
+  diagnostics: unknown[];
+  environmentId: string;
+  backend: "agent" | "local";
+  remotePath: string;
+}> {
+  if (remotePath && !isPythonRemotePath(remotePath)) {
+    return {
+      ok: true,
+      status: defaultLspStatus(""),
+      diagnostics: [],
+      environmentId: selected.id,
+      backend: "local",
+      remotePath,
+    };
+  }
+  const envForFile = await resolveLspEnvironmentTarget(selected, remotePath, workspacePathHint);
+  if (isRemoteAgentLspEnabled() && envForFile.defaultWorkspacePath) {
+    try {
+      const statusResult = await getLspStatusViaRemoteAgent(selected, envForFile.defaultWorkspacePath);
+      const diagnostics =
+        remotePath && envForFile.defaultWorkspacePath
+          ? (await getLspDiagnosticsViaRemoteAgent(selected, envForFile.defaultWorkspacePath, remotePath)).diagnostics
+          : [];
+      return {
+        ok: true,
+        status: statusResult.status,
+        diagnostics,
+        environmentId: envForFile.id,
+        backend: "agent",
+        remotePath,
+      };
+    } catch (error) {
+      perfLog("server.lsp.snapshot.agentFallback", {
+        environmentId: envForFile.id,
+        hostAlias: selected.hostAlias,
+        remotePath,
+        workspacePath: envForFile.defaultWorkspacePath,
+        fallbackReason: "agent-lspSnapshot-failed",
+        message: error instanceof Error ? error.message : "agent lsp snapshot failed",
+      });
+    }
+  }
+  const existing =
+    lspSessions.getExistingSession(envForFile.id) ??
+    (remotePath ? lspSessions.findSessionByRemotePath(remotePath) : null) ??
+    (envForFile.defaultWorkspacePath ? lspSessions.findSessionByWorkspacePath(envForFile.defaultWorkspacePath) : null);
+  return {
+    ok: true,
+    status: existing ? existing.getStatus() : defaultLspStatus(envForFile.defaultWorkspacePath ?? ""),
+    diagnostics: remotePath && existing ? existing.getDiagnostics(remotePath) : [],
+    environmentId: envForFile.id,
+    backend: "local",
+    remotePath,
+  };
+}
+
 function makeDirectoryCacheKey(environmentId: string, remotePath: string): string {
   return `${environmentId}::${remotePath}`;
 }
 
-function getCachedDirectoryEntries(environmentId: string, remotePath: string) {
+function getCachedDirectoryEntries(
+  environmentId: string,
+  remotePath: string,
+  options: {
+    allowStaleHot?: boolean;
+  } = {},
+) {
   const key = makeDirectoryCacheKey(environmentId, remotePath);
   const cached = directoryCache.get(key);
   if (!cached) {
     return null;
   }
-  if (Date.now() - cached.fetchedAt > directoryCacheTtlMs) {
+  const now = Date.now();
+  cached.lastAccessedAt = now;
+  cached.hotUntilAt = Math.max(cached.hotUntilAt, now + directoryHotCacheTtlMs);
+  const ageMs = now - cached.fetchedAt;
+  if (ageMs > directoryCacheTtlMs) {
+    if (options.allowStaleHot && cached.hotUntilAt > now) {
+      return {
+        ...cached,
+        ageMs,
+        stale: true,
+        hot: true,
+      };
+    }
     directoryCache.delete(key);
     return null;
   }
-  return cached;
+  return {
+    ...cached,
+    ageMs,
+    stale: false,
+    hot: cached.hotUntilAt > now,
+  };
 }
 
 function setCachedDirectoryEntries(
   environmentId: string,
   remotePath: string,
-  entries: Awaited<ReturnType<typeof listRemoteDirectory>>["entries"],
+  entries: DirectoryEntries,
   childDirCountsComplete = true,
 ): void {
+  const now = Date.now();
   directoryCache.set(makeDirectoryCacheKey(environmentId, remotePath), {
-    fetchedAt: Date.now(),
+    fetchedAt: now,
+    lastAccessedAt: now,
+    hotUntilAt: now + directoryHotCacheTtlMs,
     entries,
     childDirCountsComplete,
   });
@@ -232,10 +437,30 @@ function setCachedDirectoryEntries(
 
 
 // 获取 directory cache 统计信息
-function getDirectoryCacheStats(): { size: number; ttlMs: number } {
+function getDirectoryCacheStats(): { size: number; ttlMs: number; hotTtlMs: number } {
   return {
     size: directoryCache.size,
     ttlMs: directoryCacheTtlMs,
+    hotTtlMs: directoryHotCacheTtlMs,
+  };
+}
+
+function paginateDirectoryEntries(entries: DirectoryEntries, offsetRaw?: unknown, limitRaw?: unknown) {
+  const totalEntryCount = entries.length;
+  const pageOffset = Math.max(0, Number.parseInt(String(offsetRaw ?? "0"), 10) || 0);
+  const requestedLimit = Number.parseInt(String(limitRaw ?? directoryPageSize), 10) || directoryPageSize;
+  const pageLimit = Math.max(1, requestedLimit);
+  const pagedEntries = entries.slice(pageOffset, pageOffset + pageLimit);
+  const returnedEntryCount = pagedEntries.length;
+  const nextOffset = pageOffset + returnedEntryCount;
+  return {
+    entries: pagedEntries,
+    pageOffset,
+    pageLimit,
+    totalEntryCount,
+    returnedEntryCount,
+    hasMore: nextOffset < totalEntryCount,
+    nextOffset,
   };
 }
 
@@ -266,6 +491,31 @@ function invalidateDirectoryCachePath(environmentId: string, remotePath: string)
       remotePath,
     });
   }
+}
+
+function invalidateDirectoryCacheForChange(environmentId: string, remotePath: string): string[] {
+  const invalidated = new Set<string>();
+  let currentPath = normalizePosix(remotePath);
+  while (currentPath) {
+    const key = makeDirectoryCacheKey(environmentId, currentPath);
+    if (directoryCache.delete(key)) {
+      invalidated.add(currentPath);
+      perfLog("server.directory.cache.invalidate", {
+        environmentId,
+        remotePath: currentPath,
+        reason: "watch-change",
+      });
+    }
+    if (currentPath === "/") {
+      break;
+    }
+    const parentPath = posixDirname(currentPath);
+    if (!parentPath || parentPath === currentPath) {
+      break;
+    }
+    currentPath = parentPath;
+  }
+  return [...invalidated];
 }
 
 function normalizeCommandPath(baseDir: string, maybePath: string): string {
@@ -304,7 +554,7 @@ function commandLikelyMutatesFilesystem(command: string): boolean {
 function refreshDirectoryCacheForPath(
   environmentId: string,
   remotePath: string,
-  entries: Awaited<ReturnType<typeof listRemoteDirectory>>["entries"],
+  entries: DirectoryEntries,
 ): void {
   setCachedDirectoryEntries(environmentId, remotePath, entries, true);
   perfLog("server.directory.cache.refresh", {
@@ -315,22 +565,17 @@ function refreshDirectoryCacheForPath(
 }
 
 const directoryPrefetchInflight = new Map<string, Promise<void>>();
+const directoryHotRefreshInflight = new Map<string, Promise<void>>();
 
-function summarizePrefetchCandidate(
-  entry: Awaited<ReturnType<typeof listRemoteDirectory>>["entries"][number],
-) {
+function summarizePrefetchCandidate(entry: DirectoryEntry) {
   return {
     path: entry.path,
     childEntryCount: entry.childEntryCount ?? null,
   };
 }
 
-async function prefetchSmallChildDirectories(
-  environment: EnvironmentRecord,
-  parentPath: string,
-  entries: Awaited<ReturnType<typeof listRemoteDirectory>>["entries"],
-): Promise<void> {
-  const candidates = entries
+function getSmallChildDirectoryCandidates(entries: DirectoryEntries): DirectoryEntry[] {
+  return entries
     .filter(
       (entry) =>
         entry.isDirectory &&
@@ -340,8 +585,26 @@ async function prefetchSmallChildDirectories(
     )
     .sort((a, b) => (a.childEntryCount ?? Number.MAX_SAFE_INTEGER) - (b.childEntryCount ?? Number.MAX_SAFE_INTEGER))
     .slice(0, Math.max(0, childDirectoryPrefetchCandidateLimit));
+}
+
+async function prefetchSmallChildDirectories(
+  environment: EnvironmentRecord,
+  parentPath: string,
+  entries: DirectoryEntries,
+  options: {
+    includeEntries?: boolean;
+  } = {},
+): Promise<
+  Array<{
+    path: string;
+    entries: DirectoryEntries;
+    childDirCountsComplete: boolean;
+    fromCache: boolean;
+  }>
+> {
+  const candidates = getSmallChildDirectoryCandidates(entries);
   if (!candidates.length) {
-    return;
+    return [];
   }
 
   perfLog("server.directory.prefetch.requested", {
@@ -355,6 +618,13 @@ async function prefetchSmallChildDirectories(
     candidates: candidates.map(summarizePrefetchCandidate),
   });
 
+  const includeEntries = options.includeEntries === true;
+  const prefetchedResults: Array<{
+    path: string;
+    entries: DirectoryEntries;
+    childDirCountsComplete: boolean;
+    fromCache: boolean;
+  }> = [];
   const queue = [...candidates];
   const workerCount = Math.max(1, Math.min(childDirectoryPrefetchConcurrency, queue.length));
   await Promise.all(
@@ -365,7 +635,30 @@ async function prefetchSmallChildDirectories(
           return;
         }
         const cacheKey = makeDirectoryCacheKey(environment.id, next.path);
-        if (directoryPrefetchInflight.has(cacheKey) || getCachedDirectoryEntries(environment.id, next.path)) {
+        const cached = getCachedDirectoryEntries(environment.id, next.path);
+        if (cached) {
+          if (includeEntries) {
+            prefetchedResults.push({
+              path: next.path,
+              entries: cached.entries,
+              childDirCountsComplete: cached.childDirCountsComplete,
+              fromCache: true,
+            });
+          }
+          continue;
+        }
+        const inflight = directoryPrefetchInflight.get(cacheKey);
+        if (inflight) {
+          await inflight.catch(() => {});
+          const warmed = getCachedDirectoryEntries(environment.id, next.path);
+          if (includeEntries && warmed) {
+            prefetchedResults.push({
+              path: next.path,
+              entries: warmed.entries,
+              childDirCountsComplete: warmed.childDirCountsComplete,
+              fromCache: true,
+            });
+          }
           continue;
         }
         const task = (async () => {
@@ -376,11 +669,20 @@ async function prefetchSmallChildDirectories(
               includeChildDirCounts: false,
             });
             setCachedDirectoryEntries(environment.id, next.path, childListing.entries, childListing.childDirCountsComplete);
+            if (includeEntries) {
+              prefetchedResults.push({
+                path: next.path,
+                entries: childListing.entries,
+                childDirCountsComplete: childListing.childDirCountsComplete,
+                fromCache: false,
+              });
+            }
             perfLog("server.directory.prefetch.complete", {
               environmentId: environment.id,
               hostAlias: environment.hostAlias,
               parentPath,
               remotePath: next.path,
+              phase: "background-prefetch",
               entryCount: childListing.entries.length,
               elapsedMs: Date.now() - startedAt,
             });
@@ -390,6 +692,7 @@ async function prefetchSmallChildDirectories(
               hostAlias: environment.hostAlias,
               parentPath,
               remotePath: next.path,
+              phase: "background-prefetch",
               elapsedMs: Date.now() - startedAt,
               message: error instanceof Error ? error.message : String(error),
             });
@@ -402,6 +705,51 @@ async function prefetchSmallChildDirectories(
       }
     }),
   );
+  return prefetchedResults;
+}
+
+async function refreshHotDirectoryCacheInBackground(
+  environment: EnvironmentRecord,
+  remotePath: string,
+): Promise<void> {
+  const cacheKey = makeDirectoryCacheKey(environment.id, remotePath);
+  const inflight = directoryHotRefreshInflight.get(cacheKey);
+  if (inflight) {
+    return inflight;
+  }
+  const task = (async () => {
+    const startedAt = Date.now();
+    try {
+      const listing = await listRemoteDirectory(environment, remotePath, {
+        includeFileSizes: false,
+        includeChildDirCounts: true,
+        childDirCountLimit: childDirectoryProbeLimit,
+        maxChildDirCountProbes: childDirectoryProbeBudget,
+      });
+      setCachedDirectoryEntries(environment.id, remotePath, listing.entries, listing.childDirCountsComplete);
+      perfLog("server.directory.cache.hotRefresh.complete", {
+        environmentId: environment.id,
+        hostAlias: environment.hostAlias,
+        remotePath,
+        entryCount: listing.entries.length,
+        childDirCountsComplete: listing.childDirCountsComplete,
+        elapsedMs: Date.now() - startedAt,
+      });
+      await prefetchSmallChildDirectories(environment, remotePath, listing.entries);
+    } catch (error) {
+      perfLog("server.directory.cache.hotRefresh.error", {
+        environmentId: environment.id,
+        hostAlias: environment.hostAlias,
+        remotePath,
+        elapsedMs: Date.now() - startedAt,
+        message: error instanceof Error ? error.message : "hot directory cache refresh failed",
+      });
+    } finally {
+      directoryHotRefreshInflight.delete(cacheKey);
+    }
+  })();
+  directoryHotRefreshInflight.set(cacheKey, task);
+  return task;
 }
 
 function applyNoStore(res: express.Response): void {
@@ -415,6 +763,15 @@ function applyNoStoreHeaders(): Record<string, string> {
     Expires: "0",
     "Surrogate-Control": "no-store",
   };
+}
+
+function writeSseMessage(res: express.Response, event: string, payload: unknown): void {
+  const json = JSON.stringify(payload);
+  res.write(`event: ${event}\n`);
+  for (const line of json.split("\n")) {
+    res.write(`data: ${line}\n`);
+  }
+  res.write("\n");
 }
 
 function ensureCredentialRef(record: EnvironmentRecord): string | undefined {
@@ -582,7 +939,7 @@ app.use((req, res, next) => {
 });
 
 
-app.use(express.json());
+app.use(express.json({ limit: "16mb" }));
 app.disable("etag");
 app.use("/assets", express.static(join(process.cwd(), "src", "ui"), {
   etag: false,
@@ -591,6 +948,18 @@ app.use("/assets", express.static(join(process.cwd(), "src", "ui"), {
   setHeaders: (res) => applyNoStore(res),
 }));
 app.use("/vendor/monaco", express.static(join(process.cwd(), "node_modules", "monaco-editor", "min", "vs"), {
+  etag: false,
+  lastModified: false,
+  cacheControl: false,
+  setHeaders: (res) => applyNoStore(res),
+}));
+app.use("/vendor/xterm", express.static(join(process.cwd(), "node_modules", "xterm"), {
+  etag: false,
+  lastModified: false,
+  cacheControl: false,
+  setHeaders: (res) => applyNoStore(res),
+}));
+app.use("/vendor/xterm-addon-fit", express.static(join(process.cwd(), "node_modules", "@xterm", "addon-fit"), {
   etag: false,
   lastModified: false,
   cacheControl: false,
@@ -613,6 +982,9 @@ app.get("/api/status", (_req, res) => {
     sftpIdleTimeoutMs,
     directoryCacheTtlMs,
     configExists: existsSync(defaultConfigPath),
+    remoteAgentFilesEnabled: isRemoteAgentEnabled(),
+    remoteAgentTerminalEnabled: isRemoteAgentTerminalEnabled(),
+    remoteAgentLspEnabled: isRemoteAgentLspEnabled(),
   });
 });
 
@@ -776,6 +1148,8 @@ app.get("/api/environments/:id/files", async (req, res) => {
     typeof req.query.path === "string" && req.query.path
       ? req.query.path
       : selected.defaultWorkspacePath;
+  const offset = req.query.offset;
+  const limit = req.query.limit;
 
   if (!remotePath) {
     res.status(400).json({ ok: false, message: "workspace path is missing" });
@@ -784,22 +1158,41 @@ app.get("/api/environments/:id/files", async (req, res) => {
 
   try {
     const startedAt = Date.now();
-    const cachedEntries = getCachedDirectoryEntries(selected.id, remotePath);
+    const cachedEntries = getCachedDirectoryEntries(selected.id, remotePath, { allowStaleHot: true });
     if (cachedEntries) {
-      perfLog("server.directory.cache.hit", {
+      const page = paginateDirectoryEntries(cachedEntries.entries, offset, limit);
+      perfLog(cachedEntries.stale ? "server.directory.cache.hotHit" : "server.directory.cache.hit", {
         environmentId: selected.id,
         hostAlias: selected.hostAlias,
         remotePath,
         entryCount: cachedEntries.entries.length,
+        returnedEntryCount: page.returnedEntryCount,
+        pageOffset: page.pageOffset,
+        pageLimit: page.pageLimit,
+        hasMore: page.hasMore,
         childDirCountsComplete: cachedEntries.childDirCountsComplete,
+        ageMs: cachedEntries.ageMs,
+        stale: cachedEntries.stale,
+        hot: cachedEntries.hot,
       });
       res.json({
         ok: true,
         path: remotePath,
-        entries: cachedEntries.entries,
+        entries: page.entries,
         childDirCountsComplete: cachedEntries.childDirCountsComplete,
         cached: true,
+        stale: cachedEntries.stale,
+        hot: cachedEntries.hot,
+        pageOffset: page.pageOffset,
+        pageLimit: page.pageLimit,
+        returnedEntryCount: page.returnedEntryCount,
+        totalEntryCount: page.totalEntryCount,
+        hasMore: page.hasMore,
+        nextOffset: page.nextOffset,
       });
+      if (cachedEntries.stale) {
+        void refreshHotDirectoryCacheInBackground(selected, remotePath);
+      }
       return;
     }
     perfLog("server.directory.cache.miss", {
@@ -814,11 +1207,17 @@ app.get("/api/environments/:id/files", async (req, res) => {
       maxChildDirCountProbes: childDirectoryProbeBudget,
     });
     setCachedDirectoryEntries(selected.id, remotePath, listing.entries, listing.childDirCountsComplete);
+    const page = paginateDirectoryEntries(listing.entries, offset, limit);
     perfLog("server.directory.list", {
       environmentId: selected.id,
       hostAlias: selected.hostAlias,
       remotePath,
       entryCount: listing.entries.length,
+      returnedEntryCount: page.returnedEntryCount,
+      pageOffset: page.pageOffset,
+      pageLimit: page.pageLimit,
+      hasMore: page.hasMore,
+      phase: "first-paint",
       elapsedMs: Date.now() - startedAt,
       includeFileSizes: false,
       includeChildDirCounts: true,
@@ -828,8 +1227,14 @@ app.get("/api/environments/:id/files", async (req, res) => {
     res.json({
       ok: true,
       path: remotePath,
-      entries: listing.entries,
+      entries: page.entries,
       childDirCountsComplete: listing.childDirCountsComplete,
+      pageOffset: page.pageOffset,
+      pageLimit: page.pageLimit,
+      returnedEntryCount: page.returnedEntryCount,
+      totalEntryCount: page.totalEntryCount,
+      hasMore: page.hasMore,
+      nextOffset: page.nextOffset,
     });
     void prefetchSmallChildDirectories(selected, remotePath, listing.entries);
   } catch (error) {
@@ -846,6 +1251,189 @@ app.get("/api/environments/:id/files", async (req, res) => {
   }
 });
 
+app.get("/api/environments/:id/files/enrich", async (req, res) => {
+  const selected = resolveEnvironmentRecord(loadEnvironmentRegistry().find((item) => item.id === req.params.id));
+  if (!selected) {
+    res.status(404).json({ ok: false, message: "environment not found" });
+    return;
+  }
+
+  const remotePath =
+    typeof req.query.path === "string" && req.query.path
+      ? req.query.path
+      : selected.defaultWorkspacePath;
+  const offset = req.query.offset;
+  const limit = req.query.limit;
+
+  if (!remotePath) {
+    res.status(400).json({ ok: false, message: "workspace path is missing" });
+    return;
+  }
+
+  try {
+    const startedAt = Date.now();
+    const cachedParent = getCachedDirectoryEntries(selected.id, remotePath);
+    const parentListing =
+      cachedParent ??
+      {
+        fetchedAt: Date.now(),
+        ...(await listRemoteDirectory(selected, remotePath, {
+          includeFileSizes: false,
+          includeChildDirCounts: true,
+          childDirCountLimit: childDirectoryProbeLimit,
+          maxChildDirCountProbes: childDirectoryProbeBudget,
+        })),
+      };
+    if (!cachedParent) {
+      setCachedDirectoryEntries(
+        selected.id,
+        remotePath,
+        parentListing.entries,
+        parentListing.childDirCountsComplete,
+      );
+    }
+    const prefetchedDirectories = await prefetchSmallChildDirectories(selected, remotePath, parentListing.entries, {
+      includeEntries: true,
+    });
+    perfLog("server.directory.enrich", {
+      environmentId: selected.id,
+      hostAlias: selected.hostAlias,
+      remotePath,
+      phase: "background-enrich",
+      candidateCount: getSmallChildDirectoryCandidates(parentListing.entries).length,
+      prefetchedCount: prefetchedDirectories.length,
+      elapsedMs: Date.now() - startedAt,
+    });
+    res.json({
+      ok: true,
+      path: remotePath,
+      candidateCount: getSmallChildDirectoryCandidates(parentListing.entries).length,
+      directories: prefetchedDirectories.map((item) => ({
+        path: item.path,
+        entries: item.entries,
+        childDirCountsComplete: item.childDirCountsComplete,
+        fromCache: item.fromCache,
+      })),
+    });
+  } catch (error) {
+    perfLog("server.directory.enrich.error", {
+      environmentId: selected.id,
+      hostAlias: selected.hostAlias,
+      remotePath,
+      message: error instanceof Error ? error.message : "directory enrich failed",
+    });
+    res.status(500).json({
+      ok: false,
+      message: error instanceof Error ? error.message : "directory enrich failed",
+    });
+  }
+});
+
+app.get("/api/environments/:id/files/stream", async (req, res) => {
+  const selected = resolveEnvironmentRecord(loadEnvironmentRegistry().find((item) => item.id === req.params.id));
+  if (!selected) {
+    res.status(404).json({ ok: false, message: "environment not found" });
+    return;
+  }
+
+  const rawPaths = Array.isArray(req.query.path)
+    ? req.query.path
+    : typeof req.query.path === "string"
+      ? [req.query.path]
+      : [];
+  const remotePaths = [...new Set(rawPaths.map((value) => String(value || "")).filter(Boolean))];
+  if (!remotePaths.length) {
+    res.status(400).json({ ok: false, message: "at least one path is required" });
+    return;
+  }
+  if (!isRemoteAgentEnabled()) {
+    res.status(400).json({ ok: false, message: "directory stream requires remote agent files" });
+    return;
+  }
+
+  res.status(200);
+  res.setHeader("Content-Type", "text/event-stream");
+  res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
+  res.setHeader("Connection", "keep-alive");
+  res.setHeader("X-Accel-Buffering", "no");
+  res.flushHeaders?.();
+
+  let closed = false;
+  let lastHeartbeatAt = Date.now();
+  const watches = await Promise.all(
+    remotePaths.map(async (remotePath, index) =>
+      watchDirectoryViaRemoteAgent(selected, remotePath, `${selected.id}-${index}-${Date.now()}`),
+    ),
+  );
+  writeSseMessage(res, "ready", {
+    ok: true,
+    paths: watches.map((item) => item.path),
+  });
+  const watchIds = new Set(watches.map((item) => item.watchId));
+  const watchedPaths = new Set(watches.map((item) => item.path));
+  let cursor = (await getAgentEventCursorViaRemoteAgent(selected)).cursor;
+
+  const pump = async () => {
+    if (closed) {
+      return;
+    }
+    try {
+      const payload = await readAgentEventsViaRemoteAgent(selected, cursor);
+      cursor = payload.cursor;
+      const changedPaths = payload.events
+        .filter(
+          (item) =>
+            item.type === "fs.watch"
+            && item.changed
+            && typeof item.path === "string"
+            && watchIds.has(String(item.watchId || ""))
+            && watchedPaths.has(item.path),
+        )
+        .map((item) => String(item.path));
+      const uniqueChangedPaths = [...new Set(changedPaths)];
+      for (const changedPath of uniqueChangedPaths) {
+        const invalidatedPaths = invalidateDirectoryCacheForChange(selected.id, changedPath);
+        perfLog("server.directory.watch.changed", {
+          environmentId: selected.id,
+          hostAlias: selected.hostAlias,
+          remotePath: changedPath,
+          watchMode: "agent-events",
+          invalidatedPaths,
+        });
+      }
+      if (uniqueChangedPaths.length) {
+        writeSseMessage(res, "update", {
+          ok: true,
+          paths: uniqueChangedPaths,
+        });
+        lastHeartbeatAt = Date.now();
+      } else if (Date.now() - lastHeartbeatAt >= 15000) {
+        res.write(": keepalive\n\n");
+        lastHeartbeatAt = Date.now();
+      }
+    } catch (error) {
+      writeSseMessage(res, "error", {
+        ok: false,
+        message: error instanceof Error ? error.message : "directory stream failed",
+      });
+      closed = true;
+      res.end();
+    }
+  };
+
+  const interval = setInterval(() => {
+    void pump();
+  }, 1000);
+  interval.unref?.();
+  void pump();
+
+  req.on("close", () => {
+    closed = true;
+    clearInterval(interval);
+    void Promise.all(watches.map((item) => closeDirectoryWatchViaRemoteAgent(selected, item.watchId).catch(() => null)));
+  });
+});
+
 app.get("/api/environments/:id/file", async (req, res) => {
   const selected = resolveEnvironmentRecord(loadEnvironmentRegistry().find((item) => item.id === req.params.id));
   if (!selected) {
@@ -854,6 +1442,8 @@ app.get("/api/environments/:id/file", async (req, res) => {
   }
 
   const remotePath = typeof req.query.path === "string" ? req.query.path : "";
+  const offset = Number.isFinite(Number(req.query.offset)) ? Math.max(0, Number(req.query.offset)) : 0;
+  const maxBytes = Number.isFinite(Number(req.query.maxBytes)) ? Math.max(0, Number(req.query.maxBytes)) : 0;
   if (!remotePath) {
     res.status(400).json({ ok: false, message: "file path is required" });
     return;
@@ -861,17 +1451,24 @@ app.get("/api/environments/:id/file", async (req, res) => {
 
   try {
     const startedAt = Date.now();
-    const file = await readRemoteTextFile(selected, remotePath);
+    const file = await readRemoteTextFile(selected, remotePath, {
+      offset,
+      maxBytes,
+    });
     perfLog("server.file.read", {
       environmentId: selected.id,
       hostAlias: selected.hostAlias,
       remotePath,
       size: file.metadata.size,
       elapsedMs: Date.now() - startedAt,
+      offset,
+      maxBytes,
+      truncated: file.preview?.truncated ?? false,
     });
     res.json({
       ok: true,
       file,
+      largeFilePreviewBytes: LARGE_FILE_PREVIEW_BYTES,
     });
   } catch (error) {
     perfLog("server.file.read.error", {
@@ -905,6 +1502,7 @@ app.put("/api/environments/:id/file", async (req, res) => {
   }
 
   try {
+    const startedAt = Date.now();
     const envForFile = await resolveProjectEnvironment(selected, remotePath, content);
     const currentMetadata = await getRemoteFileMetadata(envForFile, remotePath);
     if (
@@ -923,15 +1521,66 @@ app.put("/api/environments/:id/file", async (req, res) => {
       return;
     }
     const result = await writeRemoteTextFile(envForFile, remotePath, content);
+    const invalidatedPaths = invalidateDirectoryCacheForChange(selected.id, remotePath);
+    if (isRemoteAgentLspEnabled() && envForFile.defaultWorkspacePath) {
+      const changeResult = await changeLspDocumentViaRemoteAgent(
+        selected,
+        envForFile.defaultWorkspacePath,
+        remotePath,
+        content,
+      );
+      const saveResult = await saveLspDocumentViaRemoteAgent(
+        selected,
+        envForFile.defaultWorkspacePath,
+        remotePath,
+      );
+      perfLog("server.file.write", {
+        environmentId: envForFile.id,
+        hostAlias: selected.hostAlias,
+        remotePath,
+        bytesWritten: result.bytesWritten,
+        diagnosticCount: saveResult.diagnostics.length,
+        invalidatedPaths,
+        elapsedMs: Date.now() - startedAt,
+        backend: "agent",
+      });
+      res.json({
+        ok: true,
+        result,
+        diagnostics: saveResult.diagnostics,
+        status: saveResult.status,
+        changeStatus: changeResult.status,
+        backend: "agent",
+      });
+      return;
+    }
     const session = lspSessions.getSession(envForFile);
     await session.changeDocument(remotePath, content);
     await session.saveDocument(remotePath);
+    perfLog("server.file.write", {
+      environmentId: envForFile.id,
+      hostAlias: selected.hostAlias,
+      remotePath,
+      bytesWritten: result.bytesWritten,
+      diagnosticCount: session.getDiagnostics(remotePath).length,
+      invalidatedPaths,
+      elapsedMs: Date.now() - startedAt,
+      backend: "local",
+    });
     res.json({
       ok: true,
       result,
       diagnostics: session.getDiagnostics(remotePath),
+      status: session.getStatus(),
+      backend: "local",
     });
   } catch (error) {
+    perfLog("server.file.write.error", {
+      environmentId: selected.id,
+      hostAlias: selected.hostAlias,
+      remotePath,
+      message: error instanceof Error ? error.message : "file write failed",
+    });
     res.status(500).json({
       ok: false,
       message: error instanceof Error ? error.message : "file write failed",
@@ -961,12 +1610,35 @@ app.post("/api/environments/:id/lsp/bootstrap", async (req, res) => {
       envForFile = await resolveProjectEnvironment(selected, remotePath);
     }
 
+    if (isRemoteAgentLspEnabled() && envForFile.defaultWorkspacePath) {
+      try {
+        const result = await ensureLspViaRemoteAgent(selected, envForFile.defaultWorkspacePath);
+        res.json({
+          ok: true,
+          status: result.status,
+          environmentId: envForFile.id,
+          backend: "agent",
+        });
+        return;
+      } catch (error) {
+        perfLog("server.lsp.bootstrap.agentFallback", {
+          environmentId: envForFile.id,
+          hostAlias: selected.hostAlias,
+          remotePath,
+          workspacePath: envForFile.defaultWorkspacePath,
+          fallbackReason: "agent-ensureLsp-failed",
+          message: error instanceof Error ? error.message : "agent lsp bootstrap failed",
+        });
+      }
+    }
+
     const session = lspSessions.getSession(envForFile);
     await session.ensureStarted();
     res.json({
       ok: true,
       status: session.getStatus(),
       environmentId: envForFile.id,
+      backend: "local",
     });
   } catch (error) {
     res.status(500).json({
@@ -987,33 +1659,161 @@ app.get("/api/environments/:id/lsp/status", async (req, res) => {
   const workspacePathHint = typeof req.query.workspacePath === "string" ? req.query.workspacePath : "";
 
   try {
-    let envForFile = selected;
-    if (workspacePathHint) {
-      envForFile = {
-        ...selected,
-        id: `${selected.id}::workspace::${workspacePathHint}`,
-        defaultWorkspacePath: workspacePathHint,
-      };
-    } else if (remotePath) {
-      envForFile = await resolveProjectEnvironment(selected, remotePath);
-    }
-
-    const existing =
-      lspSessions.getExistingSession(envForFile.id) ??
-      (remotePath ? lspSessions.findSessionByRemotePath(remotePath) : null) ??
-      (envForFile.defaultWorkspacePath ? lspSessions.findSessionByWorkspacePath(envForFile.defaultWorkspacePath) : null);
-    res.json({
-      ok: true,
-      status: existing ? existing.getStatus() : defaultLspStatus(envForFile.defaultWorkspacePath ?? ""),
-      diagnostics: remotePath && existing ? existing.getDiagnostics(remotePath) : [],
-      environmentId: envForFile.id,
-    });
+    res.json(await getLspSnapshot(selected, remotePath, workspacePathHint));
   } catch (error) {
     res.status(500).json({
       ok: false,
       message: error instanceof Error ? error.message : "failed to fetch lsp status",
     });
   }
+});
+
+app.get("/api/environments/:id/lsp/stream", async (req, res) => {
+  const selected = resolveEnvironmentRecord(loadEnvironmentRegistry().find((item) => item.id === req.params.id));
+  if (!selected) {
+    res.status(404).json({ ok: false, message: "environment not found" });
+    return;
+  }
+
+  const remotePath = typeof req.query.path === "string" ? req.query.path : "";
+  const workspacePathHint = typeof req.query.workspacePath === "string" ? req.query.workspacePath : "";
+
+  res.setHeader("Content-Type", "text/event-stream");
+  res.setHeader("Cache-Control", "no-cache, no-transform");
+  res.setHeader("Connection", "keep-alive");
+  res.flushHeaders?.();
+
+  const envForFile = await resolveLspEnvironmentTarget(selected, remotePath, workspacePathHint);
+  let closed = false;
+  let lastSerialized = "";
+  let lastSentAt = 0;
+
+  const sendEvent = (event: string, payload: unknown) => {
+    if (closed) {
+      return;
+    }
+    res.write(`event: ${event}\n`);
+    res.write(`data: ${JSON.stringify(payload)}\n\n`);
+  };
+
+  const initialSnapshot = await getLspSnapshot(selected, remotePath, workspacePathHint);
+
+  if (isRemoteAgentLspEnabled() && envForFile.defaultWorkspacePath && initialSnapshot.backend === "agent") {
+    sendEvent("ready", initialSnapshot);
+    lastSerialized = JSON.stringify(initialSnapshot);
+    lastSentAt = Date.now();
+    let cursor = (await getAgentEventCursorViaRemoteAgent(selected)).cursor;
+
+    const interval = setInterval(() => {
+      void (async () => {
+        if (closed) {
+          return;
+        }
+        try {
+          const payload = await readAgentEventsViaRemoteAgent(selected, cursor);
+          cursor = payload.cursor;
+          const relevant = (payload.events || []).filter(
+            (event) =>
+              event.workspacePath === envForFile.defaultWorkspacePath &&
+              (!remotePath || !event.path || event.path === remotePath || event.type === "lsp.status" || event.type === "lsp.exit"),
+          );
+          if (relevant.length) {
+            const snapshot = await getLspSnapshot(selected, remotePath, workspacePathHint);
+            const serialized = JSON.stringify(snapshot);
+            if (serialized !== lastSerialized) {
+              sendEvent("update", snapshot);
+              lastSerialized = serialized;
+              lastSentAt = Date.now();
+              perfLog("server.lsp.stream.event", {
+                environmentId: selected.id,
+                hostAlias: selected.hostAlias,
+                remotePath,
+                workspacePath: envForFile.defaultWorkspacePath,
+                eventCount: relevant.length,
+                eventTypes: relevant.map((event) => event.type),
+              });
+            }
+          } else if (Date.now() - lastSentAt > 15000) {
+            sendEvent("keepalive", { ok: true, at: Date.now() });
+            lastSentAt = Date.now();
+          }
+        } catch (error) {
+          const message = error instanceof Error ? error.message : "failed to stream lsp status";
+          sendEvent("error", { ok: false, message, remotePath });
+          closed = true;
+          clearInterval(interval);
+          res.end();
+        }
+      })();
+    }, 250);
+    interval.unref?.();
+    req.on("close", () => {
+      closed = true;
+      clearInterval(interval);
+      res.end();
+    });
+    return;
+  }
+
+  let inflight = false;
+  const emitSnapshot = async (force = false) => {
+    if (closed || inflight) {
+      return;
+    }
+    inflight = true;
+    const startedAt = Date.now();
+    try {
+      const snapshot = await getLspSnapshot(selected, remotePath, workspacePathHint);
+      const serialized = JSON.stringify(snapshot);
+      if (force || serialized !== lastSerialized) {
+        sendEvent(force && !lastSerialized ? "ready" : "update", snapshot);
+        lastSerialized = serialized;
+        lastSentAt = Date.now();
+        perfLog("server.lsp.stream.emit", {
+          environmentId: selected.id,
+          hostAlias: selected.hostAlias,
+          remotePath,
+          workspacePath: workspacePathHint,
+          backend: snapshot.backend,
+          elapsedMs: Date.now() - startedAt,
+          changed: true,
+        });
+      } else if (Date.now() - lastSentAt > 15000) {
+        sendEvent("keepalive", { ok: true, at: Date.now() });
+        lastSentAt = Date.now();
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "failed to stream lsp status";
+      sendEvent("error", {
+        ok: false,
+        message,
+        remotePath,
+      });
+      perfLog("server.lsp.stream.error", {
+        environmentId: selected.id,
+        hostAlias: selected.hostAlias,
+        remotePath,
+        workspacePath: workspacePathHint,
+        elapsedMs: Date.now() - startedAt,
+        message,
+      });
+    } finally {
+      inflight = false;
+    }
+  };
+
+  const interval = setInterval(() => {
+    void emitSnapshot(false);
+  }, 1000);
+  interval.unref?.();
+
+  req.on("close", () => {
+    closed = true;
+    clearInterval(interval);
+    res.end();
+  });
+
+  await emitSnapshot(true);
 });
 
 app.post("/api/environments/:id/lsp/reset", async (req, res) => {
@@ -1036,6 +1836,28 @@ app.post("/api/environments/:id/lsp/reset", async (req, res) => {
       };
     } else if (remotePath) {
       envForFile = await resolveProjectEnvironment(selected, remotePath);
+    }
+
+    if (isRemoteAgentLspEnabled() && envForFile.defaultWorkspacePath) {
+      try {
+        const result = await resetLspViaRemoteAgent(selected, envForFile.defaultWorkspacePath);
+        res.json({
+          ok: true,
+          reset: result.reset,
+          environmentId: envForFile.id,
+          backend: "agent",
+        });
+        return;
+      } catch (error) {
+        perfLog("server.lsp.reset.agentFallback", {
+          environmentId: envForFile.id,
+          hostAlias: selected.hostAlias,
+          remotePath,
+          workspacePath: envForFile.defaultWorkspacePath,
+          fallbackReason: "agent-lspReset-failed",
+          message: error instanceof Error ? error.message : "agent lsp reset failed",
+        });
+      }
     }
 
     const reset =
@@ -1065,6 +1887,7 @@ app.post("/api/environments/:id/lsp/reset", async (req, res) => {
       ok: true,
       reset,
       environmentId: envForFile.id,
+      backend: "local",
     });
   } catch (error) {
     res.status(500).json({
@@ -1096,6 +1919,28 @@ app.post("/api/environments/:id/lsp/disconnect", async (req, res) => {
       envForFile = await resolveProjectEnvironment(selected, remotePath);
     }
 
+    if (isRemoteAgentLspEnabled() && envForFile.defaultWorkspacePath) {
+      try {
+        const result = await disconnectLspViaRemoteAgent(selected, envForFile.defaultWorkspacePath);
+        res.json({
+          ok: true,
+          disconnected: result.disconnected,
+          environmentId: envForFile.id,
+          backend: "agent",
+        });
+        return;
+      } catch (error) {
+        perfLog("server.lsp.disconnect.agentFallback", {
+          environmentId: envForFile.id,
+          hostAlias: selected.hostAlias,
+          remotePath,
+          workspacePath: envForFile.defaultWorkspacePath,
+          fallbackReason: "agent-lspDisconnect-failed",
+          message: error instanceof Error ? error.message : "agent lsp disconnect failed",
+        });
+      }
+    }
+
     const disconnected =
       lspSessions.dropTransport(envForFile.id, "manual transport drop requested") ||
       (remotePath
@@ -1123,6 +1968,7 @@ app.post("/api/environments/:id/lsp/disconnect", async (req, res) => {
       ok: true,
       disconnected,
       environmentId: envForFile.id,
+      backend: "local",
     });
   } catch (error) {
     res.status(500).json({
@@ -1146,10 +1992,62 @@ app.post("/api/environments/:id/lsp/open", async (req, res) => {
     res.status(400).json({ ok: false, message: "file path is required" });
     return;
   }
+  if (!isPythonRemotePath(remotePath, languageId)) {
+    res.json({
+      ok: true,
+      diagnostics: [],
+      status: defaultLspStatus(""),
+      backend: "local",
+      skipped: true,
+      skipReason: "unsupported-file",
+    });
+    return;
+  }
 
   try {
     const startedAt = Date.now();
     const envForFile = await resolveProjectEnvironment(selected, remotePath, content);
+    if (isRemoteAgentLspEnabled() && envForFile.defaultWorkspacePath) {
+      try {
+        const result = await openLspDocumentViaRemoteAgent(
+          selected,
+          envForFile.defaultWorkspacePath,
+          remotePath,
+          content,
+          languageId,
+        );
+        perfLog("server.lsp.open", {
+          environmentId: envForFile.id,
+          hostAlias: selected.hostAlias,
+          remotePath,
+          languageId,
+          contentLength: content.length,
+          elapsedMs: Date.now() - startedAt,
+          backend: "agent",
+        });
+        res.json({
+          ok: true,
+          diagnostics: result.diagnostics,
+          status: result.status,
+          backend: "agent",
+        });
+        if (languageId === "python" || remotePath.endsWith(".py")) {
+          void warmPythonIntel(envForFile).catch(() => {});
+        }
+        return;
+      } catch (error) {
+        perfLog("server.lsp.open.agentFallback", {
+          environmentId: envForFile.id,
+          hostAlias: selected.hostAlias,
+          remotePath,
+          workspacePath: envForFile.defaultWorkspacePath,
+          languageId,
+          fallbackReason: "agent-lspOpen-failed",
+          message: error instanceof Error ? error.message : "agent lsp open failed",
+        });
+      }
+    }
+
     const session = lspSessions.getSession(envForFile);
     await session.openDocument(remotePath, content, languageId);
     perfLog("server.lsp.open", {
@@ -1159,11 +2057,13 @@ app.post("/api/environments/:id/lsp/open", async (req, res) => {
       languageId,
       contentLength: content.length,
       elapsedMs: Date.now() - startedAt,
+      backend: "local",
     });
     res.json({
       ok: true,
       diagnostics: session.getDiagnostics(remotePath),
       status: session.getStatus(),
+      backend: "local",
     });
     if (languageId === "python" || remotePath.endsWith(".py")) {
       void warmPythonIntel(envForFile).catch(() => {
@@ -1198,16 +2098,84 @@ app.post("/api/environments/:id/lsp/change", async (req, res) => {
     res.status(400).json({ ok: false, message: "file path is required" });
     return;
   }
-
-  try {
-    const envForFile = await resolveProjectEnvironment(selected, remotePath, content);
-    const session = lspSessions.getSession(envForFile);
-    await session.changeDocument(remotePath, content);
+  if (!isPythonRemotePath(remotePath)) {
     res.json({
       ok: true,
-      diagnostics: session.getDiagnostics(remotePath),
+      diagnostics: [],
+      status: defaultLspStatus(""),
+      backend: "local",
+      skipped: true,
+      skipReason: "unsupported-file",
+    });
+    return;
+  }
+
+  try {
+    const startedAt = Date.now();
+    const envForFile = await resolveProjectEnvironment(selected, remotePath, content);
+    if (isRemoteAgentLspEnabled() && envForFile.defaultWorkspacePath) {
+      try {
+        const result = await changeLspDocumentViaRemoteAgent(
+          selected,
+          envForFile.defaultWorkspacePath,
+          remotePath,
+          content,
+        );
+        res.json({
+          ok: true,
+          diagnostics: result.diagnostics,
+          status: result.status,
+          backend: "agent",
+        });
+        perfLog("server.lsp.change", {
+          environmentId: envForFile.id,
+          hostAlias: selected.hostAlias,
+          remotePath,
+          workspacePath: envForFile.defaultWorkspacePath,
+          contentLength: content.length,
+          diagnosticCount: result.diagnostics.length,
+          elapsedMs: Date.now() - startedAt,
+          backend: "agent",
+        });
+        return;
+      } catch (error) {
+        perfLog("server.lsp.change.agentFallback", {
+          environmentId: envForFile.id,
+          hostAlias: selected.hostAlias,
+          remotePath,
+          workspacePath: envForFile.defaultWorkspacePath,
+          fallbackReason: "agent-lspChange-failed",
+          message: error instanceof Error ? error.message : "agent lsp change failed",
+        });
+      }
+    }
+
+    const session = lspSessions.getSession(envForFile);
+    await session.changeDocument(remotePath, content);
+    const diagnostics = session.getDiagnostics(remotePath);
+    perfLog("server.lsp.change", {
+      environmentId: envForFile.id,
+      hostAlias: selected.hostAlias,
+      remotePath,
+      workspacePath: envForFile.defaultWorkspacePath,
+      contentLength: content.length,
+      diagnosticCount: diagnostics.length,
+      elapsedMs: Date.now() - startedAt,
+      backend: "local",
+    });
+    res.json({
+      ok: true,
+      diagnostics,
+      status: session.getStatus(),
+      backend: "local",
     });
   } catch (error) {
+    perfLog("server.lsp.change.error", {
+      environmentId: selected.id,
+      hostAlias: selected.hostAlias,
+      remotePath,
+      message: error instanceof Error ? error.message : "failed to sync document change",
+    });
     res.status(500).json({
       ok: false,
       message: error instanceof Error ? error.message : "failed to sync document change",
@@ -1227,16 +2195,77 @@ app.get("/api/environments/:id/lsp/diagnostics", async (req, res) => {
     res.status(400).json({ ok: false, message: "file path is required" });
     return;
   }
-
-  try {
-    const envForFile = await resolveProjectEnvironment(selected, remotePath);
-    const session = lspSessions.getSession(envForFile);
-    await session.ensureStarted();
+  if (!isPythonRemotePath(remotePath)) {
     res.json({
       ok: true,
-      diagnostics: session.getDiagnostics(remotePath),
+      diagnostics: [],
+      status: defaultLspStatus(""),
+      backend: "local",
+      skipped: true,
+      skipReason: "unsupported-file",
+    });
+    return;
+  }
+
+  try {
+    const startedAt = Date.now();
+    const envForFile = await resolveProjectEnvironment(selected, remotePath);
+    if (isRemoteAgentLspEnabled() && envForFile.defaultWorkspacePath) {
+      try {
+        const result = await getLspDiagnosticsViaRemoteAgent(selected, envForFile.defaultWorkspacePath, remotePath);
+        perfLog("server.lsp.diagnostics", {
+          environmentId: envForFile.id,
+          hostAlias: selected.hostAlias,
+          remotePath,
+          workspacePath: envForFile.defaultWorkspacePath,
+          diagnosticCount: result.diagnostics.length,
+          elapsedMs: Date.now() - startedAt,
+          backend: "agent",
+        });
+        res.json({
+          ok: true,
+          diagnostics: result.diagnostics,
+          status: result.status,
+          backend: "agent",
+        });
+        return;
+      } catch (error) {
+        perfLog("server.lsp.diagnostics.agentFallback", {
+          environmentId: envForFile.id,
+          hostAlias: selected.hostAlias,
+          remotePath,
+          workspacePath: envForFile.defaultWorkspacePath,
+          fallbackReason: "agent-lspDiagnostics-failed",
+          message: error instanceof Error ? error.message : "agent lsp diagnostics failed",
+        });
+      }
+    }
+
+    const session = lspSessions.getSession(envForFile);
+    await session.ensureStarted();
+    const diagnostics = session.getDiagnostics(remotePath);
+    perfLog("server.lsp.diagnostics", {
+      environmentId: envForFile.id,
+      hostAlias: selected.hostAlias,
+      remotePath,
+      workspacePath: envForFile.defaultWorkspacePath,
+      diagnosticCount: diagnostics.length,
+      elapsedMs: Date.now() - startedAt,
+      backend: "local",
+    });
+    res.json({
+      ok: true,
+      diagnostics,
+      status: session.getStatus(),
+      backend: "local",
     });
   } catch (error) {
+    perfLog("server.lsp.diagnostics.error", {
+      environmentId: selected.id,
+      hostAlias: selected.hostAlias,
+      remotePath,
+      message: error instanceof Error ? error.message : "failed to fetch diagnostics",
+    });
     res.status(500).json({
       ok: false,
       message: error instanceof Error ? error.message : "failed to fetch diagnostics",
@@ -1259,15 +2288,59 @@ app.post("/api/environments/:id/lsp/hover", async (req, res) => {
     res.status(400).json({ ok: false, message: "file path is required" });
     return;
   }
+  if (!isPythonRemotePath(remotePath)) {
+    res.json({ ok: true, hover: null, backend: "unsupported" });
+    return;
+  }
 
   try {
+    const startedAt = Date.now();
     const envForFile = await resolveProjectEnvironment(selected, remotePath, content ?? undefined);
+    if (isRemoteAgentLspEnabled() && envForFile.defaultWorkspacePath) {
+      try {
+        const result = await hoverViaRemoteAgent(selected, envForFile.defaultWorkspacePath, remotePath, {
+          line,
+          character,
+        });
+        perfLog("server.lsp.hover", {
+          environmentId: envForFile.id,
+          hostAlias: selected.hostAlias,
+          remotePath,
+          line,
+          character,
+          elapsedMs: Date.now() - startedAt,
+          backend: "agent",
+        });
+        res.json({ ok: true, hover: result.hover, backend: "agent" });
+        return;
+      } catch (error) {
+        perfLog("server.lsp.hover.agentFallback", {
+          environmentId: envForFile.id,
+          hostAlias: selected.hostAlias,
+          remotePath,
+          workspacePath: envForFile.defaultWorkspacePath,
+          line,
+          character,
+          fallbackReason: "agent-lspHover-failed",
+          message: error instanceof Error ? error.message : "agent lsp hover failed",
+        });
+      }
+    }
     const session = lspSessions.getSession(envForFile);
     const hover = await retryOnTimeout(
       () => session.hover(remotePath, { line, character }),
       LSP_HOVER_TIMEOUT_MS,
       "LSP hover",
     );
+    perfLog("server.lsp.hover", {
+      environmentId: envForFile.id,
+      hostAlias: selected.hostAlias,
+      remotePath,
+      line,
+      character,
+      elapsedMs: Date.now() - startedAt,
+      backend: "pyright",
+    });
     res.json({ ok: true, hover, backend: "pyright" });
   } catch (error) {
     try {
@@ -1303,6 +2376,10 @@ app.post("/api/environments/:id/lsp/definition", async (req, res) => {
     res.status(400).json({ ok: false, message: "file path is required" });
     return;
   }
+  if (!isPythonRemotePath(remotePath)) {
+    res.json({ ok: true, locations: [], backend: "unsupported" });
+    return;
+  }
 
   const definitionCacheKey = makeDefinitionCacheKey(req.params.id, remotePath, line, character, content);
   const cachedDefinition = definitionCache.get(definitionCacheKey);
@@ -1317,7 +2394,53 @@ app.post("/api/environments/:id/lsp/definition", async (req, res) => {
   }
 
   try {
+    const startedAt = Date.now();
     const envForFile = await resolveProjectEnvironment(selected, remotePath, content ?? undefined);
+    if (isRemoteAgentLspEnabled() && envForFile.defaultWorkspacePath) {
+      try {
+        const result = await definitionViaRemoteAgent(selected, envForFile.defaultWorkspacePath, remotePath, {
+          line,
+          character,
+        });
+        const payload = {
+          ok: true,
+          locations: result.locations,
+          locationsResolved: result.locations.map((location) => ({
+            ...location,
+            path: lspSessions.uriToRemotePath(location.uri),
+          })),
+          backend: "agent",
+        } as const;
+        rememberDefinitionCache(definitionCacheKey, {
+          locations: payload.locations,
+          locationsResolved: payload.locationsResolved,
+          backend: payload.backend,
+        });
+        perfLog("server.lsp.definition", {
+          environmentId: envForFile.id,
+          hostAlias: selected.hostAlias,
+          remotePath,
+          line,
+          character,
+          locationCount: result.locations.length,
+          elapsedMs: Date.now() - startedAt,
+          backend: "agent",
+        });
+        res.json(payload);
+        return;
+      } catch (error) {
+        perfLog("server.lsp.definition.agentFallback", {
+          environmentId: envForFile.id,
+          hostAlias: selected.hostAlias,
+          remotePath,
+          workspacePath: envForFile.defaultWorkspacePath,
+          line,
+          character,
+          fallbackReason: "agent-lspDefinition-failed",
+          message: error instanceof Error ? error.message : "agent lsp definition failed",
+        });
+      }
+    }
     const fileContent = content ?? (await readRemoteTextFile(envForFile, remotePath)).content;
     const fastLocations = await pythonDefinition(envForFile, remotePath, fileContent, { line, character });
     if (fastLocations.length) {
@@ -1357,6 +2480,16 @@ app.post("/api/environments/:id/lsp/definition", async (req, res) => {
       locations: payload.locations,
       locationsResolved: payload.locationsResolved,
       backend: payload.backend,
+    });
+    perfLog("server.lsp.definition", {
+      environmentId: envForFile.id,
+      hostAlias: selected.hostAlias,
+      remotePath,
+      line,
+      character,
+      locationCount: locations.length,
+      elapsedMs: Date.now() - startedAt,
+      backend: "pyright",
     });
     res.json(payload);
   } catch (error) {
@@ -1403,15 +2536,65 @@ app.post("/api/environments/:id/lsp/completion", async (req, res) => {
     res.status(400).json({ ok: false, message: "file path is required" });
     return;
   }
+  if (!isPythonRemotePath(remotePath)) {
+    res.json({ ok: true, items: [], backend: "unsupported" });
+    return;
+  }
 
   try {
+    const startedAt = Date.now();
     const envForFile = await resolveProjectEnvironment(selected, remotePath, content ?? undefined);
+    if (isRemoteAgentLspEnabled() && envForFile.defaultWorkspacePath) {
+      try {
+        const result = await completionViaRemoteAgent(selected, envForFile.defaultWorkspacePath, remotePath, {
+          line,
+          character,
+        });
+        perfLog("server.lsp.completion", {
+          environmentId: envForFile.id,
+          hostAlias: selected.hostAlias,
+          remotePath,
+          line,
+          character,
+          itemCount: result.items.length,
+          elapsedMs: Date.now() - startedAt,
+          backend: "agent",
+        });
+        res.json({
+          ok: true,
+          items: result.items,
+          backend: "agent",
+        });
+        return;
+      } catch (error) {
+        perfLog("server.lsp.completion.agentFallback", {
+          environmentId: envForFile.id,
+          hostAlias: selected.hostAlias,
+          remotePath,
+          workspacePath: envForFile.defaultWorkspacePath,
+          line,
+          character,
+          fallbackReason: "agent-lspCompletion-failed",
+          message: error instanceof Error ? error.message : "agent lsp completion failed",
+        });
+      }
+    }
     const session = lspSessions.getSession(envForFile);
     const items = await retryOnTimeout(
       () => session.completion(remotePath, { line, character }),
       LSP_COMPLETION_TIMEOUT_MS,
       "LSP completion",
     );
+    perfLog("server.lsp.completion", {
+      environmentId: envForFile.id,
+      hostAlias: selected.hostAlias,
+      remotePath,
+      line,
+      character,
+      itemCount: items.length,
+      elapsedMs: Date.now() - startedAt,
+      backend: "pyright",
+    });
     res.json({
       ok: true,
       items,
@@ -1445,20 +2628,25 @@ app.post("/api/environments/:id/lsp/completion", async (req, res) => {
 
     const command = typeof req.body?.command === "string" ? req.body.command : "";
     const cwd = typeof req.body?.cwd === "string" ? req.body.cwd : selected.defaultWorkspacePath || "/";
+    const terminalId = typeof req.body?.terminalId === "string" ? req.body.terminalId : "";
     if (!command) {
       res.status(400).json({ ok: false, message: "command is required" });
       return;
     }
 
-  const startedAt = Date.now();
-  perfLog("server.terminal.exec.requested", {
-    environmentId: selected.id,
-    hostAlias: selected.hostAlias,
-    cwd,
-    command,
-  });
-  try {
-    const result = await runRemoteShellCommand(selected, command, cwd);
+    const startedAt = Date.now();
+    perfLog("server.terminal.exec.requested", {
+      environmentId: selected.id,
+      hostAlias: selected.hostAlias,
+      cwd,
+      command,
+      terminalId: terminalId || null,
+      via: isRemoteAgentTerminalEnabled() ? "agent-first" : "legacy",
+    });
+    try {
+      const result = isRemoteAgentTerminalEnabled()
+        ? await execTerminalViaRemoteAgent(selected, terminalId, command, cwd)
+        : await runRemoteShellCommand(selected, command, cwd);
       const mutates = commandLikelyMutatesFilesystem(command);
       const refreshDirectories = mutates ? inferMutationDirectories(command, cwd, result.cwd) : [];
       if (mutates) {
@@ -1481,6 +2669,8 @@ app.post("/api/environments/:id/lsp/completion", async (req, res) => {
         refreshDirectories,
         elapsedMs: Date.now() - startedAt,
         command,
+        terminalId: "sessionId" in result ? result.sessionId : terminalId || null,
+        via: "sessionId" in result ? "agent" : "legacy",
       });
       res.json({
         ok: true,
@@ -1489,13 +2679,74 @@ app.post("/api/environments/:id/lsp/completion", async (req, res) => {
         exitCode: result.exitCode,
         mutates,
         refreshDirectories,
+        terminalId: "sessionId" in result ? result.sessionId : terminalId || null,
       });
     } catch (error) {
+      if (isRemoteAgentTerminalEnabled()) {
+        perfLog("server.terminal.exec.agentFallback", {
+          environmentId: selected.id,
+          hostAlias: selected.hostAlias,
+          cwd,
+          command,
+          terminalId: terminalId || null,
+          elapsedMs: Date.now() - startedAt,
+          message: error instanceof Error ? error.message : "remote agent terminal execution failed",
+        });
+        try {
+          const fallbackResult = await runRemoteShellCommand(selected, command, cwd);
+          const mutates = commandLikelyMutatesFilesystem(command);
+          const refreshDirectories = mutates ? inferMutationDirectories(command, cwd, fallbackResult.cwd) : [];
+          if (mutates) {
+            for (const path of refreshDirectories) {
+              try {
+                const listing = await listRemoteDirectory(selected, path);
+                refreshDirectoryCacheForPath(selected.id, path, listing.entries);
+              } catch {
+                invalidateDirectoryCachePath(selected.id, path);
+              }
+            }
+          }
+          perfLog("server.terminal.exec", {
+            environmentId: selected.id,
+            hostAlias: selected.hostAlias,
+            cwd,
+            nextCwd: fallbackResult.cwd,
+            exitCode: fallbackResult.exitCode,
+            mutates,
+            refreshDirectories,
+            elapsedMs: Date.now() - startedAt,
+            command,
+            terminalId: terminalId || null,
+            via: "legacy-fallback",
+          });
+          res.json({
+            ok: true,
+            output: fallbackResult.output,
+            cwd: fallbackResult.cwd,
+            exitCode: fallbackResult.exitCode,
+            mutates,
+            refreshDirectories,
+            terminalId: terminalId || null,
+          });
+          return;
+        } catch (fallbackError) {
+          perfLog("server.terminal.exec.fallbackError", {
+            environmentId: selected.id,
+            hostAlias: selected.hostAlias,
+            cwd,
+            command,
+            terminalId: terminalId || null,
+            elapsedMs: Date.now() - startedAt,
+            message: fallbackError instanceof Error ? fallbackError.message : "legacy terminal execution failed",
+          });
+        }
+      }
       perfLog("server.terminal.exec.error", {
         environmentId: selected.id,
         hostAlias: selected.hostAlias,
         cwd,
         command,
+        terminalId: terminalId || null,
         elapsedMs: Date.now() - startedAt,
         message: error instanceof Error ? error.message : "terminal command execution failed",
       });
@@ -1504,6 +2755,607 @@ app.post("/api/environments/:id/lsp/completion", async (req, res) => {
         message: error instanceof Error ? error.message : "terminal command execution failed",
       });
     }
+  });
+
+  app.post("/api/environments/:id/terminal/create", async (req, res) => {
+    const selected = resolveEnvironmentRecord(loadEnvironmentRegistry().find((item) => item.id === req.params.id));
+    if (!selected) {
+      res.status(404).json({ ok: false, message: "environment not found" });
+      return;
+    }
+    const cwd = typeof req.body?.cwd === "string" ? req.body.cwd : selected.defaultWorkspacePath || "/";
+    const terminalId = typeof req.body?.terminalId === "string" ? req.body.terminalId : "";
+    if (!isRemoteAgentTerminalEnabled()) {
+      res.json({
+        ok: true,
+        terminalId,
+        cwd,
+        created: false,
+        via: "legacy",
+      });
+      return;
+    }
+    try {
+      const startedAt = Date.now();
+      const result = await createTerminalViaRemoteAgent(selected, terminalId, cwd);
+      perfLog("server.terminal.create", {
+        environmentId: selected.id,
+        hostAlias: selected.hostAlias,
+        terminalId: result.sessionId,
+        cwd,
+        nextCwd: result.cwd,
+        created: result.created,
+        state: result.state,
+        elapsedMs: Date.now() - startedAt,
+        backend: "agent",
+      });
+      res.json({
+        ok: true,
+        terminalId: result.sessionId,
+        cwd: result.cwd,
+        created: result.created,
+        historySize: result.historySize,
+        outputCursor: result.outputCursor,
+        completedCursor: result.completedCursor,
+        state: result.state,
+        lastError: result.lastError,
+        via: "agent",
+      });
+    } catch (error) {
+      perfLog("server.terminal.create.error", {
+        environmentId: selected.id,
+        hostAlias: selected.hostAlias,
+        terminalId: terminalId || null,
+        cwd,
+        message: error instanceof Error ? error.message : "terminal create failed",
+      });
+      res.status(500).json({
+        ok: false,
+        message: error instanceof Error ? error.message : "terminal create failed",
+      });
+    }
+  });
+
+  app.post("/api/environments/:id/terminal/input", async (req, res) => {
+    const selected = resolveEnvironmentRecord(loadEnvironmentRegistry().find((item) => item.id === req.params.id));
+    if (!selected) {
+      res.status(404).json({ ok: false, message: "environment not found" });
+      return;
+    }
+    const terminalId = typeof req.body?.terminalId === "string" ? req.body.terminalId : "";
+    const command = typeof req.body?.command === "string" ? req.body.command : "";
+    if (!terminalId || !command) {
+      res.status(400).json({ ok: false, message: "terminalId and command are required" });
+      return;
+    }
+    if (!isRemoteAgentTerminalEnabled()) {
+      res.status(400).json({ ok: false, message: "streaming terminal is not enabled" });
+      return;
+    }
+    try {
+      const startedAt = Date.now();
+      const result = await writeTerminalInputViaRemoteAgent(selected, terminalId, command);
+      perfLog("server.terminal.input", {
+        environmentId: selected.id,
+        hostAlias: selected.hostAlias,
+        terminalId: result.sessionId,
+        command,
+        token: result.token,
+        accepted: result.accepted,
+        pendingCommandCount: result.pendingCommandCount,
+        elapsedMs: Date.now() - startedAt,
+      });
+      res.json({
+        ok: true,
+        terminalId: result.sessionId,
+        token: result.token,
+        accepted: result.accepted,
+        pendingCommandCount: result.pendingCommandCount,
+      });
+    } catch (error) {
+      perfLog("server.terminal.input.error", {
+        environmentId: selected.id,
+        hostAlias: selected.hostAlias,
+        terminalId,
+        command,
+        message: error instanceof Error ? error.message : "terminal input failed",
+      });
+      res.status(500).json({
+        ok: false,
+        message: error instanceof Error ? error.message : "terminal input failed",
+      });
+    }
+  });
+
+  app.post("/api/environments/:id/terminal/read", async (req, res) => {
+    const selected = resolveEnvironmentRecord(loadEnvironmentRegistry().find((item) => item.id === req.params.id));
+    if (!selected) {
+      res.status(404).json({ ok: false, message: "environment not found" });
+      return;
+    }
+    const terminalId = typeof req.body?.terminalId === "string" ? req.body.terminalId : "";
+    const outputCursor = Number.isFinite(Number(req.body?.outputCursor)) ? Number(req.body.outputCursor) : 0;
+    const completedCursor = Number.isFinite(Number(req.body?.completedCursor)) ? Number(req.body.completedCursor) : 0;
+    if (!terminalId) {
+      res.status(400).json({ ok: false, message: "terminalId is required" });
+      return;
+    }
+    if (!isRemoteAgentTerminalEnabled()) {
+      res.status(400).json({ ok: false, message: "streaming terminal is not enabled" });
+      return;
+    }
+    try {
+      const startedAt = Date.now();
+      const result = await readTerminalViaRemoteAgent(selected, terminalId, outputCursor, completedCursor);
+      perfLog("server.terminal.read", {
+        environmentId: selected.id,
+        hostAlias: selected.hostAlias,
+        terminalId: result.sessionId,
+        outputCursor,
+        completedCursor,
+        nextOutputCursor: result.outputCursor,
+        nextCompletedCursor: result.completedCursor,
+        outputLength: result.output.length,
+        completionCount: result.completed.length,
+        closed: result.closed,
+        elapsedMs: Date.now() - startedAt,
+      });
+      res.json({
+        ok: true,
+        terminalId: result.sessionId,
+        output: result.output,
+        outputCursor: result.outputCursor,
+        completedCursor: result.completedCursor,
+        completed: result.completed,
+        closed: result.closed,
+        exitCode: result.exitCode,
+        cwd: result.cwd,
+        state: result.state,
+        lastError: result.lastError,
+      });
+    } catch (error) {
+      perfLog("server.terminal.read.error", {
+        environmentId: selected.id,
+        hostAlias: selected.hostAlias,
+        terminalId,
+        outputCursor,
+        completedCursor,
+        message: error instanceof Error ? error.message : "terminal read failed",
+      });
+      res.status(500).json({
+        ok: false,
+        message: error instanceof Error ? error.message : "terminal read failed",
+      });
+    }
+  });
+
+  app.get("/api/environments/:id/terminal/stream", async (req, res) => {
+    const selected = resolveEnvironmentRecord(loadEnvironmentRegistry().find((item) => item.id === req.params.id));
+    if (!selected) {
+      res.status(404).json({ ok: false, message: "environment not found" });
+      return;
+    }
+    const terminalId = typeof req.query?.terminalId === "string" ? req.query.terminalId : "";
+    let outputCursor = Number.isFinite(Number(req.query?.outputCursor)) ? Number(req.query.outputCursor) : 0;
+    let completedCursor = Number.isFinite(Number(req.query?.completedCursor)) ? Number(req.query.completedCursor) : 0;
+    if (!terminalId) {
+      res.status(400).json({ ok: false, message: "terminalId is required" });
+      return;
+    }
+    if (!isRemoteAgentTerminalEnabled()) {
+      res.status(400).json({ ok: false, message: "streaming terminal is not enabled" });
+      return;
+    }
+
+    res.status(200);
+    res.setHeader("Content-Type", "text/event-stream");
+    res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
+    res.setHeader("Connection", "keep-alive");
+    res.setHeader("X-Accel-Buffering", "no");
+    res.flushHeaders?.();
+
+    if (isRemoteAgentEnabled()) {
+      const subscription = await subscribeTerminalViaRemoteAgent(selected, terminalId, outputCursor, completedCursor);
+      writeSseMessage(res, "ready", {
+        ok: true,
+        terminalId: subscription.terminalId,
+        outputCursor: subscription.outputCursor,
+        completedCursor: subscription.completedCursor,
+        cwd: subscription.cwd,
+        state: subscription.state,
+        lastError: subscription.lastError,
+      });
+      outputCursor = subscription.outputCursor;
+      completedCursor = subscription.completedCursor;
+      if (subscription.output || (Array.isArray(subscription.completed) && subscription.completed.length) || subscription.closed) {
+        writeSseMessage(res, "update", {
+          ok: true,
+          terminalId: subscription.terminalId,
+          output: subscription.output,
+          outputCursor: subscription.outputCursor,
+          completedCursor: subscription.completedCursor,
+          completed: subscription.completed,
+          closed: subscription.closed,
+          exitCode: subscription.exitCode,
+          cwd: subscription.cwd,
+          state: subscription.state,
+          lastError: subscription.lastError,
+        });
+      }
+      let closed = false;
+      let lastHeartbeatAt = Date.now();
+      let cursor = subscription.cursor;
+      const interval = setInterval(() => {
+        void (async () => {
+          if (closed) {
+            return;
+          }
+          try {
+            const payload = await readAgentEventsViaRemoteAgent(selected, cursor);
+            cursor = payload.cursor;
+            const relevant = (payload.events || []).filter(
+              (event) => event.terminalId === terminalId && event.type.startsWith("terminal."),
+            );
+            if (relevant.length) {
+              const latestEvent = relevant[relevant.length - 1];
+              const hasDirectDelta =
+                typeof latestEvent.outputCursor === "number" &&
+                typeof latestEvent.completedCursor === "number" &&
+                Array.isArray(latestEvent.completed);
+              const directOutputCursor = typeof latestEvent.outputCursor === "number" ? latestEvent.outputCursor : 0;
+              const directCompletedCursor =
+                typeof latestEvent.completedCursor === "number" ? latestEvent.completedCursor : 0;
+              const result = hasDirectDelta
+                ? {
+                    sessionId: latestEvent.terminalId || terminalId,
+                    output: latestEvent.output || "",
+                    outputCursor: directOutputCursor,
+                    completedCursor: directCompletedCursor,
+                    completed: latestEvent.completed,
+                    closed: Boolean(latestEvent.closed),
+                    exitCode: latestEvent.exitCode,
+                    cwd: latestEvent.cwd || "",
+                    state: latestEvent.state || (latestEvent.closed ? "closed" : "ready"),
+                    lastError: latestEvent.lastError || "",
+                  }
+                : await readTerminalViaRemoteAgent(selected, terminalId, outputCursor, completedCursor);
+              outputCursor = result.outputCursor;
+              completedCursor = result.completedCursor;
+              writeSseMessage(res, "update", {
+                ok: true,
+                terminalId: result.sessionId,
+                output: result.output,
+                outputCursor: result.outputCursor,
+                completedCursor: result.completedCursor,
+                completed: result.completed,
+                closed: result.closed,
+                exitCode: result.exitCode,
+                cwd: result.cwd,
+                state: result.state,
+                lastError: result.lastError,
+              });
+              lastHeartbeatAt = Date.now();
+              perfLog("server.terminal.stream.event", {
+                environmentId: selected.id,
+                hostAlias: selected.hostAlias,
+                terminalId,
+                eventCount: relevant.length,
+                eventTypes: relevant.map((event) => event.type),
+              });
+              if (result.closed) {
+                closed = true;
+                clearInterval(interval);
+                res.end();
+              }
+            } else if (Date.now() - lastHeartbeatAt >= 15000) {
+              res.write(": keepalive\n\n");
+              lastHeartbeatAt = Date.now();
+            }
+          } catch (error) {
+            writeSseMessage(res, "error", {
+              ok: false,
+              terminalId,
+              message: error instanceof Error ? error.message : "terminal stream failed",
+            });
+            closed = true;
+            clearInterval(interval);
+            res.end();
+          }
+        })();
+      }, 200);
+      interval.unref?.();
+      req.on("close", () => {
+        closed = true;
+        clearInterval(interval);
+      });
+      return;
+    }
+
+    writeSseMessage(res, "ready", {
+      ok: true,
+      terminalId,
+      outputCursor,
+      completedCursor,
+    });
+
+    let closed = false;
+    let lastHeartbeatAt = Date.now();
+    const pump = async () => {
+      if (closed) {
+        return;
+      }
+      try {
+        const result = await readTerminalViaRemoteAgent(selected, terminalId, outputCursor, completedCursor);
+        const hasDelta = Boolean(result.output) || (Array.isArray(result.completed) && result.completed.length > 0);
+        const cursorChanged = result.outputCursor !== outputCursor || result.completedCursor !== completedCursor;
+        outputCursor = result.outputCursor;
+        completedCursor = result.completedCursor;
+        if (hasDelta || cursorChanged || result.closed) {
+          writeSseMessage(res, "update", {
+            ok: true,
+            terminalId: result.sessionId,
+            output: result.output,
+            outputCursor: result.outputCursor,
+            completedCursor: result.completedCursor,
+            completed: result.completed,
+            closed: result.closed,
+            exitCode: result.exitCode,
+            cwd: result.cwd,
+            state: result.state,
+            lastError: result.lastError,
+          });
+          lastHeartbeatAt = Date.now();
+        } else if (Date.now() - lastHeartbeatAt >= 15000) {
+          res.write(": keepalive\n\n");
+          lastHeartbeatAt = Date.now();
+        }
+        if (result.closed) {
+          closed = true;
+          res.end();
+        }
+      } catch (error) {
+        writeSseMessage(res, "error", {
+          ok: false,
+          terminalId,
+          message: error instanceof Error ? error.message : "terminal stream failed",
+        });
+        closed = true;
+        res.end();
+      }
+    };
+
+    const interval = setInterval(() => {
+      void pump();
+    }, 150);
+    interval.unref?.();
+    void pump();
+
+    req.on("close", () => {
+      closed = true;
+      clearInterval(interval);
+    });
+  });
+
+  app.post("/api/environments/:id/terminal/close", async (req, res) => {
+    const selected = resolveEnvironmentRecord(loadEnvironmentRegistry().find((item) => item.id === req.params.id));
+    if (!selected) {
+      res.status(404).json({ ok: false, message: "environment not found" });
+      return;
+    }
+    const terminalId = typeof req.body?.terminalId === "string" ? req.body.terminalId : "";
+    if (!terminalId || !isRemoteAgentTerminalEnabled()) {
+      res.json({ ok: true, terminalId, existed: false, via: "legacy" });
+      return;
+    }
+    try {
+      const result = await closeTerminalViaRemoteAgent(selected, terminalId);
+      res.json({ ok: true, terminalId: result.sessionId, existed: result.existed, via: "agent" });
+    } catch (error) {
+      res.status(500).json({
+        ok: false,
+        message: error instanceof Error ? error.message : "terminal close failed",
+      });
+    }
+  });
+
+  app.post("/api/environments/:id/terminal/resize", async (req, res) => {
+    const selected = resolveEnvironmentRecord(loadEnvironmentRegistry().find((item) => item.id === req.params.id));
+    if (!selected) {
+      res.status(404).json({ ok: false, message: "environment not found" });
+      return;
+    }
+    const terminalId = typeof req.body?.terminalId === "string" ? req.body.terminalId : "";
+    const rows = Number.isFinite(Number(req.body?.rows)) ? Number(req.body.rows) : 24;
+    const cols = Number.isFinite(Number(req.body?.cols)) ? Number(req.body.cols) : 80;
+    if (!terminalId) {
+      res.status(400).json({ ok: false, message: "terminalId is required" });
+      return;
+    }
+    if (!isRemoteAgentTerminalEnabled()) {
+      res.json({ ok: true, terminalId, rows, cols, via: "legacy" });
+      return;
+    }
+    try {
+      const result = await resizeTerminalViaRemoteAgent(selected, terminalId, rows, cols);
+      res.json({
+        ok: true,
+        terminalId: result.sessionId,
+        rows: result.rows,
+        cols: result.cols,
+        state: result.state,
+        lastError: result.lastError,
+        via: "agent",
+      });
+    } catch (error) {
+      res.status(500).json({
+        ok: false,
+        message: error instanceof Error ? error.message : "terminal resize failed",
+      });
+    }
+  });
+
+  function sendTerminalSocketMessage(socket: WebSocket, payload: Record<string, unknown>): void {
+    if (socket.readyState !== WebSocket.OPEN) {
+      return;
+    }
+    socket.send(JSON.stringify(payload));
+  }
+
+  terminalSocketServer.on("connection", (socket, req) => {
+    let closed = false;
+    let interval: NodeJS.Timeout | null = null;
+
+    const closeSocket = () => {
+      if (closed) {
+        return;
+      }
+      closed = true;
+      if (interval) {
+        clearInterval(interval);
+        interval = null;
+      }
+      try {
+        socket.close();
+      } catch {
+        // ignore close errors
+      }
+    };
+
+    void (async () => {
+      const requestUrl = new URL(req.url || "/", "http://localhost");
+      const environmentId = requestUrl.searchParams.get("environmentId") || "";
+      const terminalId = requestUrl.searchParams.get("terminalId") || "";
+      const cwd = requestUrl.searchParams.get("cwd") || "/";
+      const selected = resolveEnvironmentRecord(loadEnvironmentRegistry().find((item) => item.id === environmentId));
+      if (!selected) {
+        sendTerminalSocketMessage(socket, { type: "error", message: "environment not found" });
+        closeSocket();
+        return;
+      }
+      if (!terminalId) {
+        sendTerminalSocketMessage(socket, { type: "error", message: "terminalId is required" });
+        closeSocket();
+        return;
+      }
+      if (!isRemoteAgentTerminalEnabled()) {
+        sendTerminalSocketMessage(socket, { type: "error", message: "remote agent terminal is not enabled" });
+        closeSocket();
+        return;
+      }
+
+      try {
+        const created = await createTerminalViaRemoteAgent(selected, terminalId, cwd);
+        let outputCursor = created.outputCursor ?? 0;
+        let completedCursor = created.completedCursor ?? 0;
+        sendTerminalSocketMessage(socket, {
+          type: "ready",
+          terminalId: created.sessionId,
+          cwd: created.cwd,
+          outputCursor,
+          completedCursor,
+          state: created.state,
+          lastError: created.lastError,
+        });
+
+        const pump = async () => {
+          if (closed) {
+            return;
+          }
+          try {
+            const result = await readTerminalViaRemoteAgent(selected, terminalId, outputCursor, completedCursor);
+            const hasDelta = Boolean(result.output) || (Array.isArray(result.completed) && result.completed.length > 0);
+            const cursorChanged = result.outputCursor !== outputCursor || result.completedCursor !== completedCursor;
+            outputCursor = result.outputCursor;
+            completedCursor = result.completedCursor;
+            if (hasDelta || cursorChanged || result.closed) {
+              sendTerminalSocketMessage(socket, {
+                type: "output",
+                terminalId: result.sessionId,
+                data: result.output,
+                outputCursor: result.outputCursor,
+                completedCursor: result.completedCursor,
+                completed: result.completed,
+                cwd: result.cwd,
+                state: result.state,
+                lastError: result.lastError,
+                closed: result.closed,
+                exitCode: result.exitCode,
+              });
+            }
+            if (result.closed) {
+              closeSocket();
+            }
+          } catch (error) {
+            sendTerminalSocketMessage(socket, {
+              type: "error",
+              terminalId,
+              message: error instanceof Error ? error.message : "terminal websocket read failed",
+            });
+            closeSocket();
+          }
+        };
+
+        interval = setInterval(() => {
+          void pump();
+        }, 100);
+        interval.unref?.();
+        void pump();
+
+        socket.on("message", (rawMessage) => {
+          void (async () => {
+            try {
+              const payload = JSON.parse(String(rawMessage || "{}")) as {
+                type?: string;
+                data?: string;
+                rows?: number;
+                cols?: number;
+              };
+              if (payload.type === "input" && typeof payload.data === "string") {
+                await writeTerminalDataViaRemoteAgent(selected, terminalId, payload.data);
+                return;
+              }
+              if (payload.type === "resize") {
+                const rows = Number.isFinite(Number(payload.rows)) ? Number(payload.rows) : 24;
+                const cols = Number.isFinite(Number(payload.cols)) ? Number(payload.cols) : 80;
+                const resized = await resizeTerminalViaRemoteAgent(selected, terminalId, rows, cols);
+                sendTerminalSocketMessage(socket, {
+                  type: "resized",
+                  terminalId: resized.sessionId,
+                  rows: resized.rows,
+                  cols: resized.cols,
+                  state: resized.state,
+                  lastError: resized.lastError,
+                });
+                return;
+              }
+              if (payload.type === "ping") {
+                sendTerminalSocketMessage(socket, { type: "pong", terminalId });
+              }
+            } catch (error) {
+              sendTerminalSocketMessage(socket, {
+                type: "error",
+                terminalId,
+                message: error instanceof Error ? error.message : "terminal websocket message failed",
+              });
+            }
+          })();
+        });
+
+        socket.on("close", () => {
+          closeSocket();
+        });
+        socket.on("error", () => {
+          closeSocket();
+        });
+      } catch (error) {
+        sendTerminalSocketMessage(socket, {
+          type: "error",
+          terminalId,
+          message: error instanceof Error ? error.message : "terminal websocket init failed",
+        });
+        closeSocket();
+      }
+    })();
   });
 
   app.post("/api/environments/:id/exec", async (req, res) => {
@@ -1548,8 +3400,21 @@ app.post("/api/environments/:id/lsp/completion", async (req, res) => {
 
     try {
       await deleteRemoteFile(selected, remotePath);
+      const invalidatedPaths = invalidateDirectoryCacheForChange(selected.id, remotePath);
+      perfLog("server.file.delete", {
+        environmentId: selected.id,
+        hostAlias: selected.hostAlias,
+        remotePath,
+        invalidatedPaths,
+      });
       res.json({ ok: true });
     } catch (error) {
+      perfLog("server.file.delete.error", {
+        environmentId: selected.id,
+        hostAlias: selected.hostAlias,
+        remotePath,
+        message: error instanceof Error ? error.message : "file deletion failed",
+      });
       res.status(500).json({
         ok: false,
         message: error instanceof Error ? error.message : "file deletion failed",
@@ -1573,8 +3438,21 @@ app.post("/api/environments/:id/lsp/completion", async (req, res) => {
 
     try {
       await deleteRemoteDirectory(selected, remotePath);
+      const invalidatedPaths = invalidateDirectoryCacheForChange(selected.id, remotePath);
+      perfLog("server.directory.delete", {
+        environmentId: selected.id,
+        hostAlias: selected.hostAlias,
+        remotePath,
+        invalidatedPaths,
+      });
       res.json({ ok: true });
     } catch (error) {
+      perfLog("server.directory.delete.error", {
+        environmentId: selected.id,
+        hostAlias: selected.hostAlias,
+        remotePath,
+        message: error instanceof Error ? error.message : "directory deletion failed",
+      });
       res.status(500).json({
         ok: false,
         message: error instanceof Error ? error.message : "directory deletion failed",
@@ -1598,8 +3476,21 @@ app.post("/api/environments/:id/lsp/completion", async (req, res) => {
 
     try {
       await createRemoteDirectory(selected, remotePath);
+      const invalidatedPaths = invalidateDirectoryCacheForChange(selected.id, remotePath);
+      perfLog("server.directory.create", {
+        environmentId: selected.id,
+        hostAlias: selected.hostAlias,
+        remotePath,
+        invalidatedPaths,
+      });
       res.json({ ok: true });
     } catch (error) {
+      perfLog("server.directory.create.error", {
+        environmentId: selected.id,
+        hostAlias: selected.hostAlias,
+        remotePath,
+        message: error instanceof Error ? error.message : "directory creation failed",
+      });
       res.status(500).json({
         ok: false,
         message: error instanceof Error ? error.message : "directory creation failed",
@@ -1794,6 +3685,288 @@ app.post("/api/environments/:id/lsp/completion", async (req, res) => {
     const cleared = clearDirectoryCacheByEnvironment(selected.id);
     res.json({ ok: true, cleared });
   });
+
+  app.get("/api/environments/:id/agent/status", async (req, res) => {
+    const selected = resolveEnvironmentRecord(loadEnvironmentRegistry().find((item) => item.id === req.params.id));
+    if (!selected) {
+      res.status(404).json({ ok: false, message: "environment not found" });
+      return;
+    }
+    try {
+      const [health, stats] = await Promise.all([
+        getRemoteAgentHealth(selected),
+        getRemoteAgentStats(selected),
+      ]);
+      res.json({
+        ok: true,
+        environmentId: selected.id,
+        hostAlias: selected.hostAlias,
+        health,
+        stats,
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "remote agent status failed";
+      perfLog("server.agent.status.offline", {
+        environmentId: selected.id,
+        hostAlias: selected.hostAlias,
+        message,
+      });
+      res.json(buildOfflineAgentSnapshot(selected, message));
+    }
+  });
+
+  app.get("/api/environments/:id/agent/log-level", async (req, res) => {
+    const selected = resolveEnvironmentRecord(loadEnvironmentRegistry().find((item) => item.id === req.params.id));
+    if (!selected) {
+      res.status(404).json({ ok: false, message: "environment not found" });
+      return;
+    }
+    try {
+      const result = await getRemoteAgentLogLevel(selected);
+      res.json({
+        ok: true,
+        environmentId: selected.id,
+        hostAlias: selected.hostAlias,
+        ...result,
+      });
+    } catch (error) {
+      res.status(500).json({
+        ok: false,
+        message: error instanceof Error ? error.message : "remote agent log level failed",
+      });
+    }
+  });
+
+  app.get("/api/environments/:id/agent/ping", async (req, res) => {
+    const selected = resolveEnvironmentRecord(loadEnvironmentRegistry().find((item) => item.id === req.params.id));
+    if (!selected) {
+      res.status(404).json({ ok: false, message: "environment not found" });
+      return;
+    }
+    try {
+      const health = await pingRemoteAgent(selected);
+      res.json({
+        ok: true,
+        environmentId: selected.id,
+        hostAlias: selected.hostAlias,
+        health,
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "remote agent ping failed";
+      perfLog("server.agent.ping.offline", {
+        environmentId: selected.id,
+        hostAlias: selected.hostAlias,
+        message,
+      });
+      const snapshot = buildOfflineAgentSnapshot(selected, message);
+      res.json({
+        ok: true,
+        environmentId: selected.id,
+        hostAlias: selected.hostAlias,
+        health: snapshot.health,
+      });
+    }
+  });
+
+  app.post("/api/environments/:id/agent/log-level", async (req, res) => {
+    const selected = resolveEnvironmentRecord(loadEnvironmentRegistry().find((item) => item.id === req.params.id));
+    if (!selected) {
+      res.status(404).json({ ok: false, message: "environment not found" });
+      return;
+    }
+    const level = typeof req.body?.level === "string" ? req.body.level : "";
+    if (!level) {
+      res.status(400).json({ ok: false, message: "level is required" });
+      return;
+    }
+    try {
+      const result = await setRemoteAgentLogLevel(
+        selected,
+        level as "error" | "warn" | "info" | "debug",
+      );
+      perfLog("server.agent.logLevel", {
+        environmentId: selected.id,
+        hostAlias: selected.hostAlias,
+        level: result.level,
+      });
+      res.json({
+        ok: true,
+        environmentId: selected.id,
+        hostAlias: selected.hostAlias,
+        ...result,
+      });
+    } catch (error) {
+      perfLog("server.agent.logLevel.error", {
+        environmentId: selected.id,
+        hostAlias: selected.hostAlias,
+        requestedLevel: level,
+        message: error instanceof Error ? error.message : "remote agent log level update failed",
+      });
+      res.status(500).json({
+        ok: false,
+        message: error instanceof Error ? error.message : "remote agent log level update failed",
+      });
+    }
+  });
+
+  app.post("/api/environments/:id/agent/shutdown", async (req, res) => {
+    const selected = resolveEnvironmentRecord(loadEnvironmentRegistry().find((item) => item.id === req.params.id));
+    if (!selected) {
+      res.status(404).json({ ok: false, message: "environment not found" });
+      return;
+    }
+    try {
+      const existed = await shutdownRemoteAgent(selected, "api shutdown requested");
+      perfLog("server.agent.shutdown", {
+        environmentId: selected.id,
+        hostAlias: selected.hostAlias,
+        existed,
+      });
+      res.json({
+        ok: true,
+        environmentId: selected.id,
+        hostAlias: selected.hostAlias,
+        existed,
+      });
+    } catch (error) {
+      perfLog("server.agent.shutdown.error", {
+        environmentId: selected.id,
+        hostAlias: selected.hostAlias,
+        message: error instanceof Error ? error.message : "remote agent shutdown failed",
+      });
+      res.status(500).json({
+        ok: false,
+        message: error instanceof Error ? error.message : "remote agent shutdown failed",
+      });
+    }
+  });
+
+  app.get("/api/environments/:id/agent/stream", async (req, res) => {
+    const selected = resolveEnvironmentRecord(loadEnvironmentRegistry().find((item) => item.id === req.params.id));
+    if (!selected) {
+      res.status(404).json({ ok: false, message: "environment not found" });
+      return;
+    }
+
+    res.status(200);
+    res.setHeader("Content-Type", "text/event-stream");
+    res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
+    res.setHeader("Connection", "keep-alive");
+    res.setHeader("X-Accel-Buffering", "no");
+    res.flushHeaders?.();
+
+    let closed = false;
+    let lastPayloadText = "";
+    let lastHeartbeatAt = Date.now();
+    const buildPayload = async () => {
+      try {
+        const [health, stats] = await Promise.all([
+          getRemoteAgentHealth(selected),
+          getRemoteAgentStats(selected),
+        ]);
+        return {
+          ok: true,
+          environmentId: selected.id,
+          hostAlias: selected.hostAlias,
+          health,
+          stats,
+        };
+      } catch (error) {
+        const message = error instanceof Error ? error.message : "remote agent stream snapshot failed";
+        perfLog("server.agent.stream.offline", {
+          environmentId: selected.id,
+          hostAlias: selected.hostAlias,
+          message,
+        });
+        return buildOfflineAgentSnapshot(selected, message);
+      }
+    };
+
+    const initialPayload = await buildPayload();
+    writeSseMessage(res, "ready", initialPayload);
+    lastPayloadText = JSON.stringify(initialPayload);
+    lastHeartbeatAt = Date.now();
+    let cursor = (await getAgentEventCursorViaRemoteAgent(selected)).cursor;
+
+    const interval = setInterval(() => {
+      void (async () => {
+        if (closed) {
+          return;
+        }
+        try {
+          const eventPayload = await readAgentEventsViaRemoteAgent(selected, cursor);
+          cursor = eventPayload.cursor;
+          const relevant = (eventPayload.events || []).filter(
+            (event) =>
+              event.type === "agent.status" ||
+              event.type.startsWith("terminal.") ||
+              event.type.startsWith("lsp.") ||
+              event.type === "agent.warn" ||
+              event.type === "agent.error",
+          );
+          if (relevant.length) {
+            const latestStatusEvent = [...relevant].reverse().find(
+              (event) => event.type === "agent.status" && event.health && event.stats,
+            );
+            const payload = latestStatusEvent?.health && latestStatusEvent?.stats
+              ? {
+                  ok: true,
+                  environmentId: selected.id,
+                  hostAlias: selected.hostAlias,
+                  health: latestStatusEvent.health,
+                  stats: latestStatusEvent.stats,
+                }
+              : await buildPayload();
+            const nextPayloadText = JSON.stringify(payload);
+            if (nextPayloadText !== lastPayloadText) {
+              writeSseMessage(res, "update", payload);
+              lastPayloadText = nextPayloadText;
+              lastHeartbeatAt = Date.now();
+              perfLog("server.agent.stream.event", {
+                environmentId: selected.id,
+                hostAlias: selected.hostAlias,
+                eventCount: relevant.length,
+                eventTypes: relevant.map((event) => event.type),
+                streamMode: latestStatusEvent ? "agent-status-event" : "rebuild-snapshot",
+              });
+            }
+          } else if (Date.now() - lastHeartbeatAt >= 15000) {
+            res.write(": keepalive\n\n");
+            lastHeartbeatAt = Date.now();
+          }
+        } catch (error) {
+          writeSseMessage(res, "error", {
+            ok: false,
+            environmentId: selected.id,
+            hostAlias: selected.hostAlias,
+            message: error instanceof Error ? error.message : "remote agent stream failed",
+          });
+          closed = true;
+          clearInterval(interval);
+          res.end();
+        }
+      })();
+    }, 250);
+    interval.unref?.();
+
+    req.on("close", () => {
+      closed = true;
+      clearInterval(interval);
+    });
+  });
+
+  app.get("/api/remote-agent/stats", async (_req, res) => {
+    try {
+      const stats = await getLocalRemoteAgentStats();
+      res.json({ ok: true, stats });
+    } catch (error) {
+      res.status(500).json({
+        ok: false,
+        message: error instanceof Error ? error.message : "remote agent stats failed",
+      });
+    }
+  });
+
   // 健康检查端点
   app.get("/api/health", (_req, res) => {
     const uptime = process.uptime();
@@ -1828,23 +4001,32 @@ app.post("/api/environments/:id/lsp/completion", async (req, res) => {
   });
 
   // 服务器统计信息端点
-  app.get("/api/server/stats", (_req, res) => {
-    const stats = {
-      uptime: Math.floor(process.uptime()),
-      memory: process.memoryUsage(),
-      cpu: process.cpuUsage(),
-      environments: loadEnvironmentRegistry().length,
-      sessions: (() => {
-        const payload = loadSessionStore();
-        return Object.keys(payload.sessions).length;
-      })(),
-      lsp: getSessionStats(lspSessions),
-      caches: {
-        definition: getDefinitionCacheStats(),
-        directory: getDirectoryCacheStats(),
-      },
-    };
-    res.json({ ok: true, stats });
+  app.get("/api/server/stats", async (_req, res) => {
+    try {
+      const remoteAgent = await getLocalRemoteAgentStats();
+      const stats = {
+        uptime: Math.floor(process.uptime()),
+        memory: process.memoryUsage(),
+        cpu: process.cpuUsage(),
+        environments: loadEnvironmentRegistry().length,
+        sessions: (() => {
+          const payload = loadSessionStore();
+          return Object.keys(payload.sessions).length;
+        })(),
+        lsp: getSessionStats(lspSessions),
+        caches: {
+          definition: getDefinitionCacheStats(),
+          directory: getDirectoryCacheStats(),
+        },
+        remoteAgent,
+      };
+      res.json({ ok: true, stats });
+    } catch (error) {
+      res.status(500).json({
+        ok: false,
+        message: error instanceof Error ? error.message : "server stats failed",
+      });
+    }
   });
   // 调试端点：列出所有环境（带详细信息）
   app.get("/api/debug/environments", (_req, res) => {
@@ -1946,6 +4128,43 @@ app.post("/api/environments/:id/lsp/completion", async (req, res) => {
 
 
 
-  app.listen(port, () => {
+  let remoteAgentShutdownStarted = false;
+  async function shutdownRemoteAgents(reason: string): Promise<void> {
+    if (remoteAgentShutdownStarted) {
+      return;
+    }
+    remoteAgentShutdownStarted = true;
+    try {
+      await disposeAllRemoteAgents(reason);
+    } catch (error) {
+      perfLog("server.shutdown.remoteAgentError", {
+        reason,
+        message: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+
+  process.once("SIGINT", () => {
+    void shutdownRemoteAgents("SIGINT").finally(() => process.exit(0));
+  });
+  process.once("SIGTERM", () => {
+    void shutdownRemoteAgents("SIGTERM").finally(() => process.exit(0));
+  });
+  process.once("beforeExit", () => {
+    void shutdownRemoteAgents("beforeExit");
+  });
+
+  httpServer.on("upgrade", (req, socket, head) => {
+    const requestUrl = new URL(req.url || "/", "http://localhost");
+    if (requestUrl.pathname !== "/ws/terminal") {
+      socket.destroy();
+      return;
+    }
+    terminalSocketServer.handleUpgrade(req, socket, head, (webSocket) => {
+      terminalSocketServer.emit("connection", webSocket, req);
+    });
+  });
+
+  httpServer.listen(port, () => {
     console.log(`Remote IDE prototype listening on http://localhost:${port}`);
   });

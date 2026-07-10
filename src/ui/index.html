@@ -651,7 +651,7 @@
       .editor-panel {
         display: flex;
         flex-direction: column;
-        gap: 12px;
+        gap: 6px;
         min-height: 0;
         flex: 1 1 auto;
         height: 100%;
@@ -673,9 +673,9 @@
 
       .tabs-bar {
         display: flex;
-        gap: 8px;
+        gap: 6px;
         overflow: auto;
-        padding-bottom: 4px;
+        padding-bottom: 0;
         position: relative;
         z-index: 2;
       }
@@ -733,7 +733,7 @@
       .current-file {
         display: grid;
         grid-template-columns: 1fr auto;
-        gap: 4px;
+        gap: 2px;
         align-items: center;
       }
 
@@ -761,6 +761,30 @@
         background: rgba(255, 255, 255, 0.65);
         overflow: auto;
         padding: 12px 14px;
+      }
+
+      .large-file-banner {
+        display: none;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        padding: 8px 12px;
+        border: 1px solid rgba(20, 95, 85, 0.2);
+        border-radius: 14px;
+        background: rgba(20, 95, 85, 0.08);
+        font-size: 12px;
+      }
+
+      .large-file-banner.visible {
+        display: flex;
+      }
+
+      .large-file-banner .toolbar-actions {
+        flex-wrap: nowrap;
+      }
+
+      .large-file-banner .toolbar-actions button {
+        white-space: nowrap;
       }
 
       .diagnostics-title {
@@ -1038,27 +1062,41 @@
                                       display: flex;
                                     }
 
-                        .terminal-output {
-                                                                                                  margin: 0;
-                                                                                                  padding: 6px 6px;
-                                                                                                  overflow: auto;
-                                                                                                  border-radius: 12px;
-                                                                                                  background: #1b1d21;
-                                                                                                  color: #d6deeb;
-                                                                                                  min-height: 0;
-                                                                                                  flex: 1;
-                                                                                                  font: 12px/1.45 Consolas, "Cascadia Mono", monospace;
-                                                                                                  white-space: pre-wrap;
-                                                                                                  margin-top: 0;
-                                                                                                  /* outline: 1px dashed lime; */
-                                                                                                }
+      .terminal-output {
+        display: none;
+        margin: 0;
+        padding: 6px 6px;
+        overflow: auto;
+        border-radius: 12px;
+        background: #1b1d21;
+        color: #d6deeb;
+        min-height: 0;
+        flex: 1;
+        font: 12px/1.45 Consolas, "Cascadia Mono", monospace;
+        white-space: pre-wrap;
+        margin-top: 0;
+      }
+
+      .terminal-surface {
+        min-height: 0;
+        flex: 1;
+        overflow: hidden;
+        border-radius: 12px;
+        background: #1b1d21;
+        border: 1px solid rgba(255, 255, 255, 0.04);
+      }
+
+      .terminal-surface .xterm {
+        height: 100%;
+        padding: 6px;
+      }
 
       .terminal-cwd {
         display: none;
       }
 
       .terminal-form {
-                          display: flex;
+                          display: none;
                           align-items: center;
                           gap: 8px;
                           min-height: 36px;
@@ -1122,8 +1160,12 @@
         background: #fffdf8;
         color: var(--text);
         font: 14px/1.5 Consolas, "Cascadia Mono", monospace;
+        overflow: auto;
       }
     </style>
+    <link rel="stylesheet" href="/vendor/xterm/css/xterm.css" />
+    <script src="/vendor/xterm/lib/xterm.js"></script>
+    <script src="/vendor/xterm-addon-fit/lib/addon-fit.js"></script>
   
 
     <!-- Particle System -->
@@ -1350,9 +1392,6 @@
 </head>
   <body>
     <main class="shell">
-      <section class="hero">
-        <div class="eyebrow">Remote IDE Prototype</div>
-      </section>
 
       <section class="layout">
         <div class="card env-card">
@@ -1381,9 +1420,6 @@
         <div class="workspace-grid">
           <div class="card workspace-card">
             <div class="card-inner">
-              <div class="toolbar">
-                <h2>Remote Files</h2>
-              </div>
               <div id="currentPath" class="pathbar">No environment selected</div>
               <div id="explorer" class="explorer-list"></div>
             </div>
@@ -1408,6 +1444,7 @@
                     <div id="editorMeta" class="mini editor-meta"></div>
                   </div>
                   <div class="toolbar-actions">
+                    <button id="toggleWrapButton" class="secondary">Wrap On</button>
                     <button id="toggleTerminalsButton" class="secondary">Terminals</button>
                     <button id="bootstrapLspButton" class="secondary">Start LSP</button>
                     <button id="saveButton">Save</button>
@@ -1415,6 +1452,15 @@
                 </div>
                 <div id="tabsBar" class="tabs-bar"></div>
                 <div id="conflictPanel" class="conflict-panel"></div>
+                <div id="largeFileBanner" class="large-file-banner">
+                  <div id="largeFileBannerText">Large file preview mode.</div>
+                  <div class="toolbar-actions">
+                    <button id="loadMoreFileButton" class="secondary" type="button">Load More</button>
+                    <button id="openFullFileButton" class="secondary" type="button">Open Full</button>
+                    <button id="scrollTopFileButton" class="secondary" type="button">Top</button>
+                    <button id="scrollEndFileButton" class="secondary" type="button">End</button>
+                  </div>
+                </div>
                 <div class="editor-stage">
                   <div id="editor"></div>
                 </div>
@@ -1422,11 +1468,15 @@
                 <div id="terminalPanel" class="terminal-panel">
                                   <div class="terminal-toolbar">
                                     <button id="newTerminalButton" class="secondary">New</button>
+                                    <button id="copyTerminalButton" class="secondary" type="button">Copy</button>
+                                    <button id="pasteTerminalButton" class="secondary" type="button">Paste</button>
+                                    <button id="clearTerminalButton" class="secondary" type="button">Clear</button>
                                     <div class="terminal-tab-list">
                                       <div id="terminalTabs" class="terminal-tabs"></div>
                                     </div>
                                   </div>
                                   <div id="terminalCwd" class="terminal-cwd">No terminal selected.</div>
+                                  <div id="terminalSurface" class="terminal-surface"></div>
                                   <pre id="terminalOutput" class="terminal-output">(no terminal output)</pre>
                                   <div class="terminal-form">
                                     <input id="terminalInput" class="terminal-input" type="text" placeholder="Enter a remote shell command" />
@@ -1461,14 +1511,20 @@
         environmentSessions: new Map(),
         changeTimers: new Map(),
         diagnosticsTimers: new Map(),
+        firstDiagnosticsPending: new Map(),
+        firstTerminalOutputPending: new Map(),
         sessionPersistTimer: null,
         appStatus: null,
         currentDiagnostics: [],
         currentLspStatus: null,
+        currentAgentStatus: null,
         lastIntelBackend: null,
         lspStatusPoller: null,
+        agentStatusPoller: null,
         lspStatusRequest: null,
+        agentStatusRequest: null,
         lspStatusLastAt: 0,
+        agentStatusLastAt: 0,
         lspRecoveryInFlight: false,
         lspAutoRecoveryDisabled: false,
         lspRecoveryAttempts: [],
@@ -1483,12 +1539,29 @@
         plainEditorEl: null,
         monacoProvidersRegistered: false,
         explorerEntries: new Map(),
+        directoryListingMeta: new Map(),
         expandedDirs: new Set(),
         loadingDirs: new Set(),
+        loadingDirectoryPages: new Set(),
+        directoryEnrichInflight: new Set(),
+        directoryEnrichCompleted: new Set(),
+        directoryEntrySources: new Map(),
+        directoryFirstExpandLogged: new Set(),
         definitionCache: new Map(),
+        editorWordWrap: true,
+        currentEditorReadOnly: false,
+        terminalHistoryByEnv: new Map(),
+        terminalHistoryIndexByEnv: new Map(),
+        largeFileStatesByPath: new Map(),
+        suppressModelSyncPath: null,
+        editorScrollDisposable: null,
         terminalsVisible: false,
         terminalsByEnv: new Map(),
         activeTerminalByEnv: new Map(),
+        xterm: null,
+        xtermFitAddon: null,
+        xtermSocket: null,
+        xtermTerminalId: "",
       };
 
       const ENV_SESSION_STORAGE_KEY = "remote-ide.environment-sessions.v1";
@@ -1506,8 +1579,15 @@
       const editorMeta = document.getElementById("editorMeta");
       const tabsBar = document.getElementById("tabsBar");
       const conflictPanel = document.getElementById("conflictPanel");
+      const largeFileBanner = document.getElementById("largeFileBanner");
+      const largeFileBannerText = document.getElementById("largeFileBannerText");
+      const loadMoreFileButton = document.getElementById("loadMoreFileButton");
+      const openFullFileButton = document.getElementById("openFullFileButton");
+      const scrollTopFileButton = document.getElementById("scrollTopFileButton");
+      const scrollEndFileButton = document.getElementById("scrollEndFileButton");
       const saveButton = document.getElementById("saveButton");
       const bootstrapLspButton = document.getElementById("bootstrapLspButton");
+      const toggleWrapButton = document.getElementById("toggleWrapButton");
       const toggleTerminalsButton = document.getElementById("toggleTerminalsButton");
       const diagnosticsPanel = document.getElementById("diagnosticsPanel");
       const refreshStatusesButton = document.getElementById("refreshStatusesButton");
@@ -1516,20 +1596,477 @@
             const terminalControls = document.getElementById("terminalControls");
             const terminalTabs = document.getElementById("terminalTabs");
             const terminalCwd = document.getElementById("terminalCwd");
+            const terminalSurface = document.getElementById("terminalSurface");
             const terminalOutput = document.getElementById("terminalOutput");
             const terminalInput = document.getElementById("terminalInput");
             const terminalRunButton = document.getElementById("terminalRunButton");
+            const copyTerminalButton = document.getElementById("copyTerminalButton");
+            const pasteTerminalButton = document.getElementById("pasteTerminalButton");
+            const clearTerminalButton = document.getElementById("clearTerminalButton");
+      const terminalPollers = new Map();
+      const terminalStreams = new Map();
+      const LARGE_FILE_LSP_SYNC_BYTES = 1024 * 1024;
+      const LARGE_FILE_PREVIEW_MIN_BYTES = 256 * 1024;
+      const LARGE_FILE_PREVIEW_MAX_BYTES = 768 * 1024;
+      const LARGE_FILE_AUTOLOAD_MIN_BYTES = 192 * 1024;
+      const LARGE_FILE_AUTOLOAD_MAX_BYTES = 512 * 1024;
+      const LARGE_FILE_BASIC_MODE_MIN_BYTES = 512 * 1024;
+      const LARGE_FILE_AUTOLOAD_THRESHOLD_PX = 240;
+      const LARGE_FILE_AUTOLOAD_THRESHOLD_LINES = 24;
+      let explorerWatchStream = null;
+      let explorerWatchKey = "";
+      let lspStatusStream = null;
+      let lspStatusStreamKey = "";
+      let agentStatusStream = null;
             const newTerminalButton = document.getElementById("newTerminalButton");
       const workspaceResizeHandle = document.getElementById("workspaceResizeHandle");
             let monacoAmdRequire = null;
 
-            function createEmptySessionState() {
+      function createEmptySessionState() {
         return {
           currentPath: null,
           openTabs: [],
           currentFilePath: null,
           cursorPositions: {},
         };
+      }
+
+      function isPythonPath(path) {
+        return typeof path === "string" && path.toLowerCase().endsWith(".py");
+      }
+
+      function isLargeFileBasicModePath(path, content = null) {
+        const largeFileState = getLargeFileState(path);
+        if (largeFileState) {
+          return true;
+        }
+        if (typeof content === "string" && content.length > LARGE_FILE_BASIC_MODE_MIN_BYTES) {
+          return true;
+        }
+        const metadata = state.fileMetadata.get(path);
+        return Number(metadata?.size || 0) > LARGE_FILE_BASIC_MODE_MIN_BYTES;
+      }
+
+      function shouldUseLspForPath(path, content = null) {
+        return isPythonPath(path) && !isLargeFileBasicModePath(path, content);
+      }
+
+      function editorLanguageForPath(path, options = {}) {
+        if (options.basicMode || isLargeFileBasicModePath(path)) {
+          return "plaintext";
+        }
+        return guessLanguage(path);
+      }
+
+      function isLargeFileForLsp(path, content) {
+        if (!shouldUseLspForPath(path, content)) {
+          return true;
+        }
+        return typeof content === "string" && content.length > LARGE_FILE_LSP_SYNC_BYTES;
+      }
+
+      function estimateVisibleEditorLineCount() {
+        if (state.editorRuntime === "monaco" && state.editor?.getVisibleRanges) {
+          const ranges = state.editor.getVisibleRanges() || [];
+          const visibleLines = ranges.reduce((total, range) => total + Math.max(0, range.endLineNumber - range.startLineNumber + 1), 0);
+          if (visibleLines > 0) {
+            return visibleLines;
+          }
+          const layoutHeight = state.editor.getLayoutInfo?.().height ?? 0;
+          const lineHeight = state.editor.getOption?.(state.monaco?.editor?.EditorOption?.lineHeight) || 20;
+          if (layoutHeight > 0 && lineHeight > 0) {
+            return Math.max(12, Math.ceil(layoutHeight / lineHeight));
+          }
+        }
+        if (state.plainEditorEl) {
+          const lineHeight = Number.parseFloat(window.getComputedStyle(state.plainEditorEl).lineHeight || "20") || 20;
+          if (state.plainEditorEl.clientHeight > 0) {
+            return Math.max(12, Math.ceil(state.plainEditorEl.clientHeight / lineHeight));
+          }
+        }
+        return 32;
+      }
+
+      function clampBytes(value, minBytes, maxBytes) {
+        return Math.max(minBytes, Math.min(maxBytes, Math.round(value)));
+      }
+
+      function estimateInitialPreviewBytes(path) {
+        const visibleLines = estimateVisibleEditorLineCount();
+        const targetLines = Math.max(visibleLines * 5, 180);
+        const estimatedCharsPerLine = path.endsWith(".jsonl") ? 220 : path.endsWith(".log") ? 180 : 140;
+        return clampBytes(targetLines * estimatedCharsPerLine, LARGE_FILE_PREVIEW_MIN_BYTES, LARGE_FILE_PREVIEW_MAX_BYTES);
+      }
+
+      function estimateAutoloadChunkBytes(path) {
+        const preview = getLargeFileState(path);
+        const modelState = state.models.get(path);
+        const visibleLines = estimateVisibleEditorLineCount();
+        const targetLines = Math.max(visibleLines * 4, 140);
+        const lineCount = modelState?.model?.getLineCount?.() || 0;
+        const bytesPerLine =
+          preview?.loadedBytes && lineCount > 0
+            ? Math.max(120, preview.loadedBytes / lineCount)
+            : path.endsWith(".jsonl")
+              ? 220
+              : 150;
+        return clampBytes(targetLines * bytesPerLine, LARGE_FILE_AUTOLOAD_MIN_BYTES, LARGE_FILE_AUTOLOAD_MAX_BYTES);
+      }
+
+      function updateWrapButtonLabel() {
+        if (!toggleWrapButton) {
+          return;
+        }
+        toggleWrapButton.textContent = state.editorWordWrap ? "Wrap On" : "Wrap Off";
+      }
+
+      function applyEditorWrapPreference() {
+        updateWrapButtonLabel();
+        if (state.editorRuntime === "monaco" && state.editor?.updateOptions) {
+          state.editor.updateOptions({
+            wordWrap: state.editorWordWrap ? "on" : "off",
+            scrollbar: {
+              horizontal: state.editorWordWrap ? "hidden" : "auto",
+              alwaysConsumeMouseWheel: false,
+            },
+          });
+        }
+        if (state.plainEditorEl) {
+          state.plainEditorEl.wrap = state.editorWordWrap ? "soft" : "off";
+          state.plainEditorEl.style.whiteSpace = state.editorWordWrap ? "pre-wrap" : "pre";
+          state.plainEditorEl.style.overflowX = state.editorWordWrap ? "hidden" : "auto";
+          state.plainEditorEl.style.overflowY = "auto";
+        }
+      }
+
+      function getTerminalHistory(envId = state.selectedId) {
+        if (!envId) {
+          return [];
+        }
+        return state.terminalHistoryByEnv.get(envId) || [];
+      }
+
+      function setEditorReadOnly(readOnly) {
+        state.currentEditorReadOnly = Boolean(readOnly);
+        saveButton.disabled = state.currentEditorReadOnly;
+        if (state.editorRuntime === "monaco" && state.editor?.updateOptions) {
+          state.editor.updateOptions({ readOnly: state.currentEditorReadOnly });
+        }
+        if (state.plainEditorEl) {
+          state.plainEditorEl.readOnly = state.currentEditorReadOnly;
+        }
+      }
+
+      function formatByteCount(bytes) {
+        const value = Number(bytes) || 0;
+        if (value >= 1024 * 1024) {
+          return `${(value / (1024 * 1024)).toFixed(value >= 10 * 1024 * 1024 ? 0 : 1)} MB`;
+        }
+        if (value >= 1024) {
+          return `${Math.round(value / 1024)} KB`;
+        }
+        return `${value} B`;
+      }
+
+      function scrollEditorToTop() {
+        if (state.editorRuntime === "monaco" && state.editor?.setScrollTop) {
+          state.editor.setScrollTop(0);
+          state.editor.setScrollLeft?.(0);
+          state.editor.focus?.();
+          return;
+        }
+        if (state.plainEditorEl) {
+          state.plainEditorEl.scrollTop = 0;
+          state.plainEditorEl.scrollLeft = 0;
+          state.plainEditorEl.focus();
+        }
+      }
+
+      function scrollEditorToBottom() {
+        if (state.editorRuntime === "monaco" && state.editor) {
+          const model = state.editor.getModel?.();
+          const lineCount = model?.getLineCount?.() || 1;
+          const lastLineLength = model?.getLineMaxColumn?.(lineCount) || 1;
+          state.editor.revealPositionInCenter?.({
+            lineNumber: lineCount,
+            column: lastLineLength,
+          });
+          state.editor.setPosition?.({
+            lineNumber: lineCount,
+            column: lastLineLength,
+          });
+          state.editor.focus?.();
+          return;
+        }
+        if (state.plainEditorEl) {
+          state.plainEditorEl.scrollTop = state.plainEditorEl.scrollHeight;
+          state.plainEditorEl.focus();
+        }
+      }
+
+      function getLargeFileState(path = state.currentFilePath) {
+        if (!path) {
+          return null;
+        }
+        return state.largeFileStatesByPath.get(path) || null;
+      }
+
+      function updateLargeFileBanner() {
+        if (
+          !largeFileBanner ||
+          !largeFileBannerText ||
+          !loadMoreFileButton ||
+          !openFullFileButton ||
+          !scrollTopFileButton ||
+          !scrollEndFileButton
+        ) {
+          return;
+        }
+        const preview = getLargeFileState();
+        const visible = Boolean(preview);
+        largeFileBanner.classList.toggle("visible", visible);
+        if (!visible) {
+          return;
+        }
+        largeFileBannerText.textContent = preview.truncated
+          ? `Large file basic mode. Loaded ${formatByteCount(preview.loadedBytes || 0)} / ${formatByteCount(preview.totalSize || 0)}. Continue scrolling to auto-load more.`
+          : `Large file basic mode. Fully loaded ${formatByteCount(preview.totalSize || 0)}.`;
+        loadMoreFileButton.disabled = !preview.truncated || Boolean(preview.loading);
+        openFullFileButton.disabled = !preview.truncated || Boolean(preview.openingFull);
+        scrollTopFileButton.disabled = false;
+        scrollEndFileButton.disabled = false;
+      }
+
+      function maybeAutoloadLargeFileFromScroll() {
+        const preview = getLargeFileState();
+        if (!preview?.truncated || preview.loading) {
+          return;
+        }
+        if (state.editorRuntime === "monaco" && state.editor) {
+          const model = state.editor.getModel?.();
+          const totalLoadedLines = model?.getLineCount?.() || 0;
+          const visibleRanges = state.editor.getVisibleRanges?.() || [];
+          const lastVisibleLine = visibleRanges.reduce(
+            (maxLine, range) => Math.max(maxLine, range.endLineNumber || 0),
+            0,
+          );
+          const thresholdLines = Math.max(
+            LARGE_FILE_AUTOLOAD_THRESHOLD_LINES,
+            Math.ceil(estimateVisibleEditorLineCount() / 2),
+          );
+          if (totalLoadedLines > 0 && lastVisibleLine >= totalLoadedLines - thresholdLines) {
+            void loadMoreCurrentLargeFile();
+          }
+          return;
+        }
+        if (state.plainEditorEl) {
+          if (
+            state.plainEditorEl.scrollTop + state.plainEditorEl.clientHeight >=
+            state.plainEditorEl.scrollHeight - LARGE_FILE_AUTOLOAD_THRESHOLD_PX
+          ) {
+            void loadMoreCurrentLargeFile();
+          }
+        }
+      }
+
+      function attachEditorAutoloadHooks() {
+        state.editorScrollDisposable?.dispose?.();
+        state.editorScrollDisposable = null;
+        if (state.editorRuntime === "monaco" && state.editor?.onDidScrollChange) {
+          state.editorScrollDisposable = state.editor.onDidScrollChange(() => {
+            maybeAutoloadLargeFileFromScroll();
+          });
+        }
+      }
+
+      function sendTerminalInput(data) {
+        if (!data || state.xtermSocket?.readyState !== WebSocket.OPEN) {
+          return false;
+        }
+        state.xtermSocket.send(JSON.stringify({ type: "input", data }));
+        return true;
+      }
+
+      async function copyTerminalSelection() {
+        const selection = state.xterm?.getSelection?.() || "";
+        if (!selection) {
+          return false;
+        }
+        try {
+          if (navigator.clipboard?.writeText) {
+            await navigator.clipboard.writeText(selection);
+            return true;
+          }
+        } catch {
+          // ignore clipboard failures
+        }
+        return false;
+      }
+
+      async function pasteIntoTerminal() {
+        try {
+          const pastedText = await navigator.clipboard?.readText?.();
+          if (!pastedText) {
+            return false;
+          }
+          return sendTerminalInput(pastedText);
+        } catch {
+          return false;
+        }
+      }
+
+      function clearActiveTerminalDisplay() {
+        const active = getActiveTerminal();
+        if (active) {
+          active.output = [];
+        }
+        state.xterm?.clear?.();
+        renderTerminalPanel();
+      }
+
+      function closeXtermSocket() {
+        if (state.xtermSocket) {
+          try {
+            state.xtermSocket.close();
+          } catch {
+            // ignore
+          }
+          state.xtermSocket = null;
+        }
+        state.xtermTerminalId = "";
+      }
+
+      function ensureXterm() {
+        if (state.xterm || !terminalSurface || !window.Terminal || !window.FitAddon?.FitAddon) {
+          return state.xterm;
+        }
+        const xterm = new window.Terminal({
+          cursorBlink: true,
+          fontFamily: 'Consolas, "Cascadia Mono", monospace',
+          fontSize: 12,
+          theme: {
+            background: "#1b1d21",
+            foreground: "#d6deeb",
+          },
+          convertEol: false,
+          scrollback: 5000,
+        });
+        const fitAddon = new window.FitAddon.FitAddon();
+        xterm.loadAddon(fitAddon);
+        xterm.open(terminalSurface);
+        fitAddon.fit();
+        xterm.attachCustomKeyEventHandler((event) => {
+          const isModifierCopy = (event.ctrlKey || event.metaKey) && !event.altKey;
+          if (event.type !== "keydown") {
+            return true;
+          }
+          if (isModifierCopy && event.shiftKey && event.key.toLowerCase() === "c") {
+            void copyTerminalSelection();
+            return false;
+          }
+          if (isModifierCopy && event.shiftKey && event.key.toLowerCase() === "v") {
+            void pasteIntoTerminal();
+            return false;
+          }
+          if (isModifierCopy && !event.shiftKey && event.key.toLowerCase() === "l") {
+            clearActiveTerminalDisplay();
+            return false;
+          }
+          if (isModifierCopy && !event.shiftKey && event.key.toLowerCase() === "c") {
+            if (state.xterm?.hasSelection?.()) {
+              void copyTerminalSelection();
+              return false;
+            }
+            sendTerminalInput("\u0003");
+            return false;
+          }
+          return true;
+        });
+        xterm.onData((data) => {
+          sendTerminalInput(data);
+        });
+        terminalSurface.addEventListener("contextmenu", (event) => {
+          event.preventDefault();
+          void pasteIntoTerminal().finally(() => {
+            state.xterm?.focus?.();
+          });
+        });
+        state.xterm = xterm;
+        state.xtermFitAddon = fitAddon;
+        return xterm;
+      }
+
+      function connectXtermToTerminal(terminal) {
+        if (!state.selectedId || !terminal?.id || !window.WebSocket) {
+          return;
+        }
+        ensureXterm();
+        if (!state.xterm || !state.xtermFitAddon) {
+          return;
+        }
+        if (state.xtermTerminalId === terminal.id && state.xtermSocket?.readyState === WebSocket.OPEN) {
+          return;
+        }
+        closeXtermSocket();
+        state.xterm.reset();
+        const params = new URLSearchParams({
+          environmentId: state.selectedId,
+          terminalId: terminal.id,
+          cwd: terminal.cwd || "/",
+        });
+        const socket = new WebSocket(`${window.location.protocol === "https:" ? "wss" : "ws"}://${window.location.host}/ws/terminal?${params.toString()}`);
+        state.xtermSocket = socket;
+        state.xtermTerminalId = terminal.id;
+        socket.addEventListener("open", () => {
+          state.xtermFitAddon.fit();
+          const cols = state.xterm.cols || 80;
+          const rows = state.xterm.rows || 24;
+          socket.send(JSON.stringify({ type: "resize", cols, rows }));
+        });
+        socket.addEventListener("message", (event) => {
+          try {
+            const payload = JSON.parse(String(event.data || "{}"));
+            if (payload.type === "ready") {
+              terminal.id = payload.terminalId || terminal.id;
+              terminal.cwd = payload.cwd || terminal.cwd;
+              terminal.outputCursor = Number.isFinite(payload.outputCursor) ? payload.outputCursor : terminal.outputCursor || 0;
+              terminal.completedCursor = Number.isFinite(payload.completedCursor) ? payload.completedCursor : terminal.completedCursor || 0;
+              setTerminalState(terminal, payload.state || "ready", payload.lastError || "");
+              renderTerminalPanel();
+              return;
+            }
+            if (payload.type === "output") {
+              terminal.outputCursor = Number.isFinite(payload.outputCursor) ? payload.outputCursor : terminal.outputCursor || 0;
+              terminal.completedCursor = Number.isFinite(payload.completedCursor) ? payload.completedCursor : terminal.completedCursor || 0;
+              terminal.cwd = payload.cwd || terminal.cwd;
+              setTerminalState(terminal, payload.closed ? "closed" : (payload.state || "ready"), payload.lastError || "");
+              if (payload.data) {
+                state.xterm.write(String(payload.data));
+              }
+              if (payload.closed) {
+                closeXtermSocket();
+              }
+              renderTerminalPanel();
+              return;
+            }
+            if (payload.type === "error") {
+              state.xterm.writeln(`\r\n[terminal error] ${payload.message || "unknown error"}`);
+              setTerminalState(terminal, "degraded", payload.message || "terminal websocket error");
+              renderTerminalPanel();
+            }
+          } catch (error) {
+            writePerfLog("terminal.xterm.parse.error", {
+              environmentId: state.selectedId,
+              terminalId: terminal.id,
+              message: String(error),
+            });
+          }
+        });
+        socket.addEventListener("close", () => {
+          if (state.xtermTerminalId === terminal.id) {
+            state.xtermSocket = null;
+          }
+        });
       }
 
       function readStoredSessions() {
@@ -1719,6 +2256,99 @@
         output.textContent = `${message}\n\n${JSON.stringify(payload, null, 2)}`;
       }
 
+      function makeDirectoryEnrichKey(envId, remotePath) {
+        return `${envId || ""}::${remotePath || ""}`;
+      }
+
+      function getWatchedExplorerPaths() {
+        if (!state.selectedId || !state.currentPath) {
+          return [];
+        }
+        return [...new Set([state.currentPath, ...state.expandedDirs].filter(Boolean))];
+      }
+
+      function currentExplorerWatchKey() {
+        return `${state.selectedId || ""}::${getWatchedExplorerPaths().sort().join("|")}`;
+      }
+
+      function stopExplorerWatchStream() {
+        if (explorerWatchStream) {
+          explorerWatchStream.close();
+          explorerWatchStream = null;
+        }
+        explorerWatchKey = "";
+      }
+
+      async function refreshExplorerPaths(paths = []) {
+        if (!state.selectedId) {
+          return;
+        }
+        const targets = [...new Set(paths.filter(Boolean))];
+        if (!targets.length) {
+          return;
+        }
+        for (const path of targets) {
+          try {
+            const entries = await fetchDirectoryEntries(path);
+            state.explorerEntries.set(path, entries);
+          } catch (error) {
+            writePerfLog("directory.watch.refresh.error", {
+              environmentId: state.selectedId,
+              path,
+              message: String(error),
+            });
+          }
+        }
+        renderExplorer({ preserveScroll: true });
+      }
+
+      function startExplorerWatchStream(options = {}) {
+        if (!state.selectedId || !state.currentPath || typeof EventSource === "undefined" || document.hidden) {
+          stopExplorerWatchStream();
+          return;
+        }
+        const watchedPaths = getWatchedExplorerPaths();
+        if (!watchedPaths.length) {
+          stopExplorerWatchStream();
+          return;
+        }
+        const nextKey = currentExplorerWatchKey();
+        if (!options.forceRestart && explorerWatchStream && explorerWatchKey === nextKey) {
+          return;
+        }
+        stopExplorerWatchStream();
+        const params = new URLSearchParams();
+        for (const path of watchedPaths) {
+          params.append("path", path);
+        }
+        const stream = new EventSource(
+          `/api/environments/${encodeURIComponent(state.selectedId)}/files/stream?${params.toString()}`
+        );
+        explorerWatchStream = stream;
+        explorerWatchKey = nextKey;
+        stream.addEventListener("update", (event) => {
+          try {
+            const payload = JSON.parse(event.data);
+            const paths = Array.isArray(payload?.paths) ? payload.paths : [];
+            if (paths.length) {
+              void refreshExplorerPaths(paths);
+            }
+          } catch (error) {
+            writePerfLog("directory.watch.parse.error", {
+              environmentId: state.selectedId,
+              message: String(error),
+            });
+          }
+        });
+        stream.addEventListener("error", (event) => {
+          stopExplorerWatchStream();
+          writePerfLog("directory.watch.stream.error", {
+            environmentId: state.selectedId,
+            message: String(event?.type || "stream error"),
+          });
+        });
+      }
+
       function getTerminalSessions(envId = state.selectedId) {
         if (!envId) {
           return [];
@@ -1735,16 +2365,44 @@
         return terminals.find((item) => item.id === activeId) || terminals[0] || null;
       }
 
+      function setTerminalState(terminal, nextState, errorMessage = "") {
+        if (!terminal) {
+          return;
+        }
+        terminal.state = nextState;
+        terminal.lastError = errorMessage || "";
+        terminal.connected = nextState === "ready";
+      }
+
+      function terminalStateLabel(terminal) {
+        const stateValue = terminal?.state || (terminal?.connected ? "ready" : "closed");
+        if (stateValue === "connecting") {
+          return "connecting";
+        }
+        if (stateValue === "degraded") {
+          return "degraded";
+        }
+        if (stateValue === "closed") {
+          return "closed";
+        }
+        return terminal?.running ? "busy" : "ready";
+      }
+
       function renderTerminalPanel() {
         const visible = state.terminalsVisible && !!state.selectedId;
                 terminalPanel.classList.toggle("visible", visible);
                 terminalControls?.classList.toggle("visible", visible);
                 toggleTerminalsButton.textContent = visible ? "Hide Terminals" : "Terminals";
                 if (!visible) {
+                  closeXtermSocket();
                   return;
                 }
                 const terminals = getTerminalSessions();
                 const active = getActiveTerminal();
+                if (!active) {
+                  closeXtermSocket();
+                  state.xterm?.reset?.();
+                }
                 terminalTabs.innerHTML = "";
                 for (const terminal of terminals) {
                   const button = document.createElement("button");
@@ -1758,14 +2416,38 @@
                   terminalTabs.appendChild(button);
                 }
         if (terminalCwd) {
-          terminalCwd.textContent = active ? `cwd: ${active.cwd}` : "No terminal selected.";
+          const detail = active?.lastError ? ` | ${active.lastError}` : "";
+          terminalCwd.textContent = active
+            ? `cwd: ${active.cwd} | ${terminalStateLabel(active)}${detail}`
+            : "No terminal selected.";
+        }
+        if (terminalSurface) {
+          terminalSurface.style.display = window.Terminal ? "block" : "none";
+        }
+        if (terminalOutput) {
+          terminalOutput.style.display = window.Terminal ? "none" : "block";
         }
         terminalOutput.textContent = active ? active.output.join("\n") || "(no terminal output)" : "(no terminal output)";
         terminalOutput.scrollTop = terminalOutput.scrollHeight;
-        terminalInput.disabled = !active || active.running;
-        terminalRunButton.disabled = !active || active.running;
+        terminalInput.disabled = !active || active.running || active.state === "connecting";
+        terminalRunButton.disabled = !active || active.running || active.state === "connecting";
+        if (copyTerminalButton) {
+          copyTerminalButton.disabled = !active;
+        }
+        if (pasteTerminalButton) {
+          pasteTerminalButton.disabled = !active;
+        }
+        if (clearTerminalButton) {
+          clearTerminalButton.disabled = !active;
+        }
+        if (active?.connected) {
+          connectXtermToTerminal(active);
+          requestAnimationFrame(() => {
+            void resizeActiveTerminal();
+          });
+        }
         if (active && !active.running) {
-          requestAnimationFrame(() => terminalInput.focus());
+          requestAnimationFrame(() => state.xterm?.focus?.());
         }
       }
 
@@ -1783,11 +2465,17 @@
           label: `Term ${terminals.length + 1}`,
           cwd: state.currentPath || env?.defaultWorkspacePath || "/",
           output: [`Terminal ready for ${env?.hostAlias || "environment"}.`],
+          state: "connecting",
+          lastError: "",
           connected: false,
           running: false,
+          outputCursor: 0,
+          completedCursor: 0,
+          pendingToken: "",
         };
         state.terminalsByEnv.set(state.selectedId, [terminal]);
         state.activeTerminalByEnv.set(state.selectedId, terminal.id);
+        void createRemoteTerminalSession(terminal);
         return terminal;
       }
 
@@ -1802,13 +2490,284 @@
           label: `Term ${terminals.length + 1}`,
           cwd: state.currentPath || env?.defaultWorkspacePath || "/",
           output: [`Terminal ready for ${env?.hostAlias || "environment"}.`],
+          state: "connecting",
+          lastError: "",
           connected: false,
           running: false,
+          outputCursor: 0,
+          completedCursor: 0,
+          pendingToken: "",
         };
         terminals.push(terminal);
         state.terminalsByEnv.set(state.selectedId, terminals);
         state.activeTerminalByEnv.set(state.selectedId, terminal.id);
+        void createRemoteTerminalSession(terminal);
         renderTerminalPanel();
+      }
+
+      async function createRemoteTerminalSession(terminal) {
+        if (!state.selectedId || !terminal?.id) {
+          return;
+        }
+        setTerminalState(terminal, "connecting");
+        try {
+          const result = await postJson(`/api/environments/${encodeURIComponent(state.selectedId)}/terminal/create`, {
+            terminalId: terminal.id,
+            cwd: terminal.cwd,
+          });
+          terminal.id = result.terminalId || terminal.id;
+          terminal.cwd = result.cwd || terminal.cwd;
+          setTerminalState(terminal, result.via === "agent" ? (result.state || "ready") : "closed", result.lastError || "");
+          terminal.outputCursor = Number.isFinite(result.outputCursor) ? result.outputCursor : terminal.outputCursor || 0;
+          terminal.completedCursor = Number.isFinite(result.completedCursor) ? result.completedCursor : terminal.completedCursor || 0;
+          state.firstTerminalOutputPending.set(terminal.id, performance.now());
+          if (getActiveTerminal()?.id === terminal.id) {
+            connectXtermToTerminal(terminal);
+          }
+          renderTerminalPanel();
+          renderEnvironments();
+        } catch (error) {
+          setTerminalState(terminal, "degraded", String(error));
+          writePerfLog("terminal.create.error", {
+            environmentId: state.selectedId,
+            terminalId: terminal.id,
+            cwd: terminal.cwd,
+            message: String(error),
+          });
+          renderTerminalPanel();
+          renderEnvironments();
+        }
+      }
+
+      function stopTerminalPollLoop(terminalId) {
+        const timer = terminalPollers.get(terminalId);
+        if (timer) {
+          clearTimeout(timer);
+          terminalPollers.delete(terminalId);
+        }
+      }
+
+      function stopTerminalStream(terminalId) {
+        const stream = terminalStreams.get(terminalId);
+        if (stream) {
+          stream.close();
+          terminalStreams.delete(terminalId);
+        }
+      }
+
+      function appendTerminalOutput(terminal, text) {
+        if (!text) {
+          return;
+        }
+        const normalized = String(text).replace(/\n+$/g, "");
+        if (!normalized) {
+          return;
+        }
+        terminal.output.push(normalized);
+      }
+
+      function handleTerminalStreamUpdate(terminal, result) {
+        terminal.outputCursor = Number.isFinite(result.outputCursor) ? result.outputCursor : terminal.outputCursor || 0;
+        terminal.completedCursor = Number.isFinite(result.completedCursor) ? result.completedCursor : terminal.completedCursor || 0;
+        terminal.cwd = result.cwd || terminal.cwd;
+        setTerminalState(terminal, result.closed ? "closed" : (result.state || "ready"), result.lastError || "");
+        appendTerminalOutput(terminal, result.output);
+        const pendingFirstOutputAt = state.firstTerminalOutputPending.get(terminal.id);
+        const hasVisibleTerminalActivity =
+          Boolean(result.output) || (Array.isArray(result.completed) && result.completed.length > 0);
+        if (pendingFirstOutputAt && hasVisibleTerminalActivity) {
+          state.firstTerminalOutputPending.delete(terminal.id);
+          writePerfLog("terminal.firstOutput", {
+            environmentId: state.selectedId,
+            terminalId: terminal.id,
+            cwd: terminal.cwd,
+            state: result.state || (result.closed ? "closed" : "ready"),
+            outputLength: typeof result.output === "string" ? result.output.length : 0,
+            completionCount: Array.isArray(result.completed) ? result.completed.length : 0,
+            elapsedMs: Math.round(performance.now() - pendingFirstOutputAt),
+          });
+        }
+        if (Array.isArray(result.completed) && result.completed.length) {
+          for (const item of result.completed) {
+            if (terminal.pendingToken && item.token === terminal.pendingToken) {
+              terminal.pendingToken = "";
+              terminal.running = false;
+              terminal.cwd = item.cwd || terminal.cwd;
+              if (typeof item.exitCode === "number" && item.exitCode !== 0) {
+                terminal.output.push(`[exit ${item.exitCode}]`);
+              }
+            }
+          }
+        }
+        if (result.closed) {
+          terminal.running = false;
+          stopTerminalStream(terminal.id);
+          stopTerminalPollLoop(terminal.id);
+        }
+        renderTerminalPanel();
+        renderEnvironments();
+      }
+
+      function scheduleTerminalPollLoop(terminal) {
+        stopTerminalPollLoop(terminal.id);
+        const timer = setTimeout(() => {
+          void pollTerminalOutput(terminal);
+        }, terminal.running ? 150 : 400);
+        terminalPollers.set(terminal.id, timer);
+      }
+
+      function startTerminalPollLoop(terminal) {
+        if (!terminal?.connected) {
+          return;
+        }
+        scheduleTerminalPollLoop(terminal);
+      }
+
+      async function inspectTerminalAfterStreamError(terminal) {
+        if (!state.selectedId || !terminal?.id) {
+          return null;
+        }
+        try {
+          const result = await postJson(`/api/environments/${encodeURIComponent(state.selectedId)}/terminal/read`, {
+            terminalId: terminal.id,
+            outputCursor: terminal.outputCursor || 0,
+            completedCursor: terminal.completedCursor || 0,
+          });
+          handleTerminalStreamUpdate(terminal, result);
+          writePerfLog("terminal.stream.inspect", {
+            environmentId: state.selectedId,
+            terminalId: terminal.id,
+            closed: Boolean(result.closed),
+            state: result.state || "",
+            lastError: result.lastError || "",
+          });
+          return result;
+        } catch (error) {
+          writePerfLog("terminal.stream.inspect.error", {
+            environmentId: state.selectedId,
+            terminalId: terminal.id,
+            message: String(error),
+          });
+          return null;
+        }
+      }
+
+      async function resizeActiveTerminal() {
+        if (!state.selectedId) {
+          return;
+        }
+        const terminal = getActiveTerminal();
+        if (!terminal?.connected || !terminalSurface) {
+          return;
+        }
+        state.xtermFitAddon?.fit?.();
+        const cols = Math.max(40, state.xterm?.cols || Math.floor((terminalSurface.clientWidth || 0) / 8));
+        const rows = Math.max(12, state.xterm?.rows || Math.floor((terminalSurface.clientHeight || 0) / 18));
+        try {
+          if (state.xtermSocket?.readyState === WebSocket.OPEN && state.xtermTerminalId === terminal.id) {
+            state.xtermSocket.send(JSON.stringify({ type: "resize", rows, cols }));
+          } else {
+            const result = await postJson(`/api/environments/${encodeURIComponent(state.selectedId)}/terminal/resize`, {
+              terminalId: terminal.id,
+              rows,
+              cols,
+            });
+            setTerminalState(terminal, result.state || "ready", result.lastError || "");
+          }
+        } catch (error) {
+          writePerfLog("terminal.resize.error", {
+            environmentId: state.selectedId,
+            terminalId: terminal.id,
+            message: String(error),
+          });
+        }
+      }
+
+      function startTerminalStream(terminal) {
+        if (!terminal?.connected || !state.selectedId || typeof EventSource === "undefined") {
+          startTerminalPollLoop(terminal);
+          return;
+        }
+        stopTerminalPollLoop(terminal.id);
+        stopTerminalStream(terminal.id);
+        const params = new URLSearchParams({
+          terminalId: terminal.id,
+          outputCursor: String(terminal.outputCursor || 0),
+          completedCursor: String(terminal.completedCursor || 0),
+        });
+        const stream = new EventSource(
+          `/api/environments/${encodeURIComponent(state.selectedId)}/terminal/stream?${params.toString()}`
+        );
+        terminalStreams.set(terminal.id, stream);
+        void resizeActiveTerminal();
+        stream.addEventListener("update", (event) => {
+          try {
+            const result = JSON.parse(event.data);
+            handleTerminalStreamUpdate(terminal, result);
+          } catch (error) {
+            writePerfLog("terminal.stream.parse.error", {
+              environmentId: state.selectedId,
+              terminalId: terminal.id,
+              message: String(error),
+            });
+          }
+        });
+        stream.addEventListener("error", async (event) => {
+          stopTerminalStream(terminal.id);
+          if (terminal.connected) {
+            const inspected = await inspectTerminalAfterStreamError(terminal);
+            const terminalMessage =
+              inspected?.lastError ||
+              (inspected?.closed ? "terminal closed" : "") ||
+              "terminal stream transport error";
+            setTerminalState(terminal, inspected?.closed ? "closed" : "degraded", terminalMessage);
+            writePerfLog("terminal.stream.error", {
+              environmentId: state.selectedId,
+              terminalId: terminal.id,
+              message: String(event?.type || "stream error"),
+              classifiedAs: inspected?.closed ? "session-closed" : inspected ? "stream-recovered" : "transport-error",
+              terminalMessage,
+            });
+            if (!inspected?.closed) {
+              startTerminalPollLoop(terminal);
+            }
+            renderTerminalPanel();
+            renderEnvironments();
+          }
+        });
+      }
+
+      async function pollTerminalOutput(terminal) {
+        if (!state.selectedId || !terminal?.id || !terminal.connected) {
+          stopTerminalPollLoop(terminal?.id);
+          return;
+        }
+        try {
+          const result = await postJson(`/api/environments/${encodeURIComponent(state.selectedId)}/terminal/read`, {
+            terminalId: terminal.id,
+            outputCursor: terminal.outputCursor || 0,
+            completedCursor: terminal.completedCursor || 0,
+          });
+          handleTerminalStreamUpdate(terminal, result);
+          if (result.closed) {
+            terminal.running = false;
+            stopTerminalPollLoop(terminal.id);
+          } else {
+            scheduleTerminalPollLoop(terminal);
+          }
+        } catch (error) {
+          setTerminalState(terminal, "degraded", String(error));
+          terminal.running = false;
+          stopTerminalPollLoop(terminal.id);
+          stopTerminalStream(terminal.id);
+          writePerfLog("terminal.poll.error", {
+            environmentId: state.selectedId,
+            terminalId: terminal.id,
+            message: String(error),
+          });
+          renderTerminalPanel();
+          renderEnvironments();
+        }
       }
 
       async function refreshExplorerAfterTerminalCommand(paths = []) {
@@ -1828,6 +2787,7 @@
           }
         }
         renderExplorer();
+        startExplorerWatchStream({ forceRestart: true });
       }
 
       async function runActiveTerminalCommand() {
@@ -1840,27 +2800,50 @@
         if (!terminal || !command) {
           return;
         }
+        const history = [...getTerminalHistory(), command].slice(-100);
+        state.terminalHistoryByEnv.set(state.selectedId, history);
+        state.terminalHistoryIndexByEnv.set(state.selectedId, -1);
         terminal.running = true;
+        terminal.pendingToken = "";
+        if (terminal.state !== "ready") {
+          setTerminalState(terminal, "connecting");
+        }
         terminal.output.push(`${terminal.cwd}$ ${command}`);
         terminalInput.value = "";
         renderTerminalPanel();
         try {
-          const result = await postJson(`/api/environments/${encodeURIComponent(state.selectedId)}/terminal/exec`, {
-            command,
-            cwd: terminal.cwd,
-          });
-          terminal.connected = true;
-          terminal.cwd = result.cwd || terminal.cwd;
-          terminal.output.push(result.output || "(empty)");
-          if (typeof result.exitCode === "number" && result.exitCode !== 0) {
-            terminal.output.push(`[exit ${result.exitCode}]`);
-          }
-          if (result.mutates) {
-            await refreshExplorerAfterTerminalCommand(result.refreshDirectories || []);
+          if (terminal.connected) {
+            const inputResult = await postJson(`/api/environments/${encodeURIComponent(state.selectedId)}/terminal/input`, {
+              terminalId: terminal.id,
+              command,
+            });
+            terminal.id = inputResult.terminalId || terminal.id;
+            terminal.pendingToken = inputResult.token || "";
+            startTerminalPollLoop(terminal);
+          } else {
+            const result = await postJson(`/api/environments/${encodeURIComponent(state.selectedId)}/terminal/exec`, {
+              command,
+              cwd: terminal.cwd,
+              terminalId: terminal.id,
+            });
+            setTerminalState(terminal, "ready");
+            terminal.id = result.terminalId || terminal.id;
+            terminal.cwd = result.cwd || terminal.cwd;
+            if (result.output) {
+              terminal.output.push(result.output);
+            }
+            if (typeof result.exitCode === "number" && result.exitCode !== 0) {
+              terminal.output.push(`[exit ${result.exitCode}]`);
+            }
+            if (result.mutates) {
+              await refreshExplorerAfterTerminalCommand(result.refreshDirectories || []);
+            }
+            terminal.running = false;
           }
           renderEnvironments();
         } catch (error) {
-          terminal.connected = false;
+          setTerminalState(terminal, "degraded", String(error));
+          terminal.pendingToken = "";
           const message = String(error);
           terminal.output.push(message);
           writePerfLog("terminal.exec.error", {
@@ -1871,7 +2854,9 @@
           });
           renderEnvironments();
         } finally {
-          terminal.running = false;
+          if (!terminal.connected || !terminal.pendingToken) {
+            terminal.running = false;
+          }
           renderTerminalPanel();
           requestAnimationFrame(() => terminalInput.focus());
         }
@@ -1958,11 +2943,42 @@
         if (state.selectedId === envId && state.currentLspStatus?.connected) {
           return true;
         }
+        if (state.selectedId === envId && state.currentAgentStatus?.health?.status === "online") {
+          return true;
+        }
         return hasConnectedTerminal(envId);
       }
 
       function getProbePresentation(envId) {
         const probe = state.envProbeStatus.get(envId);
+        if (state.selectedId === envId && state.currentAgentStatus?.health) {
+          const agentHealth = state.currentAgentStatus.health;
+          if (agentHealth.status === "online") {
+            return {
+              label: "status: agent online",
+              className: "status-badge online",
+              detail: `agent online | term ${agentHealth.terminalSessionCount || 0} | lsp ${agentHealth.lspSessionCount || 0}`,
+            };
+          }
+          if (agentHealth.status === "degraded") {
+            return {
+              label: "status: agent degraded",
+              className: "status-badge offline",
+              detail:
+                agentHealth.recentErrors?.[agentHealth.recentErrors.length - 1] ||
+                "agent reported degraded state",
+            };
+          }
+          if (agentHealth.status === "offline") {
+            return {
+              label: "status: agent offline",
+              className: "status-badge offline",
+              detail:
+                agentHealth.recentErrors?.[agentHealth.recentErrors.length - 1] ||
+                "agent reported offline state",
+            };
+          }
+        }
         if (isEnvironmentCurrentlyConnected(envId)) {
           return {
             label: "status: connected",
@@ -2006,7 +3022,6 @@
           activeEnvSummary.innerHTML = "";
           return;
         }
-        const isConnected = Boolean(selected);
         activeEnvSummary.innerHTML = `
           <div class="env-summary-grid">
             <div>
@@ -2228,6 +3243,76 @@
         }).catch(() => {});
       }
 
+      function makeDirectoryStateKey(environmentId, remotePath) {
+        return `${environmentId || ""}::${remotePath || ""}`;
+      }
+
+      function setDirectoryEntrySource(environmentId, remotePath, metadata = {}) {
+        if (!environmentId || !remotePath) {
+          return;
+        }
+        state.directoryEntrySources.set(makeDirectoryStateKey(environmentId, remotePath), {
+          ...metadata,
+          hydratedAtMs: Date.now(),
+        });
+      }
+
+      function getDirectoryEntrySource(environmentId, remotePath) {
+        if (!environmentId || !remotePath) {
+          return null;
+        }
+        return state.directoryEntrySources.get(makeDirectoryStateKey(environmentId, remotePath)) || null;
+      }
+
+      function setDirectoryListingMeta(environmentId, remotePath, metadata = {}) {
+        if (!environmentId || !remotePath) {
+          return;
+        }
+        state.directoryListingMeta.set(makeDirectoryStateKey(environmentId, remotePath), {
+          totalEntryCount: Number.isFinite(Number(metadata.totalEntryCount)) ? Number(metadata.totalEntryCount) : 0,
+          returnedEntryCount: Number.isFinite(Number(metadata.returnedEntryCount)) ? Number(metadata.returnedEntryCount) : 0,
+          pageOffset: Number.isFinite(Number(metadata.pageOffset)) ? Number(metadata.pageOffset) : 0,
+          pageLimit: Number.isFinite(Number(metadata.pageLimit)) ? Number(metadata.pageLimit) : 0,
+          nextOffset: Number.isFinite(Number(metadata.nextOffset)) ? Number(metadata.nextOffset) : 0,
+          hasMore: metadata.hasMore === true,
+        });
+      }
+
+      function getDirectoryListingMeta(environmentId, remotePath) {
+        if (!environmentId || !remotePath) {
+          return null;
+        }
+        return state.directoryListingMeta.get(makeDirectoryStateKey(environmentId, remotePath)) || null;
+      }
+
+      function logDirectoryExpand(environmentId, remotePath, options = {}) {
+        if (!environmentId || !remotePath) {
+          return;
+        }
+        const key = makeDirectoryStateKey(environmentId, remotePath);
+        const source = getDirectoryEntrySource(environmentId, remotePath);
+        const nowMs = Date.now();
+        const eventPayload = {
+          environmentId,
+          path: remotePath,
+          entryCount: Array.isArray(options.entries) ? options.entries.length : undefined,
+          totalElapsedMs: options.totalElapsedMs,
+          firstExpand: !state.directoryFirstExpandLogged.has(key),
+          dataSource: source?.source || options.dataSource || "unknown",
+          usedWarmEntries: options.usedWarmEntries === true,
+          childDirCountsComplete:
+            typeof source?.childDirCountsComplete === "boolean" ? source.childDirCountsComplete : undefined,
+          warmAgeMs: typeof source?.hydratedAtMs === "number" ? Math.max(0, nowMs - source.hydratedAtMs) : undefined,
+          prefetchedFromPath: source?.parentPath || undefined,
+          prefetchedFromCache: source?.fromCache === true,
+        };
+        writePerfLog("directory.expand", eventPayload);
+        if (!state.directoryFirstExpandLogged.has(key)) {
+          state.directoryFirstExpandLogged.add(key);
+          writePerfLog("directory.firstExpand", eventPayload);
+        }
+      }
+
       async function putJson(url, body) {
         return getJson(url, {
           method: "PUT",
@@ -2338,6 +3423,8 @@
         textarea.placeholder = "Open a file from Remote Files.";
         editorContainer.appendChild(textarea);
         state.plainEditorEl = textarea;
+        applyEditorWrapPreference();
+        setEditorReadOnly(state.currentEditorReadOnly);
         let currentModel = null;
         const cursorListeners = new Set();
         const emitCursor = () => {
@@ -2347,6 +3434,9 @@
         };
         textarea.addEventListener("click", emitCursor);
         textarea.addEventListener("keyup", emitCursor);
+        textarea.addEventListener("scroll", () => {
+          maybeAutoloadLargeFileFromScroll();
+        });
         textarea.addEventListener("input", () => {
           if (currentModel && currentModel.getValue() !== textarea.value) {
             currentModel.setValue(textarea.value);
@@ -2405,6 +3495,7 @@
           },
         };
         state.editorRuntime = "plain";
+        attachEditorAutoloadHooks();
         saveButton.disabled = false;
         bootstrapLspButton.disabled = false;
         state.editor.onDidChangeCursorPosition(() => {
@@ -2434,7 +3525,7 @@
             modelState.model.dispose?.();
             const monacoModel = state.monaco.editor.createModel(
               text,
-              guessLanguage(path),
+              editorLanguageForPath(path),
               state.monaco.Uri.parse(remoteUri(path)),
             );
             const listener = attachModelListeners(path, monacoModel);
@@ -2444,7 +3535,7 @@
         editorContainer.innerHTML = "";
         state.editor = state.monaco.editor.create(editorContainer, {
           value: "",
-          language: "python",
+          language: "plaintext",
           automaticLayout: true,
           theme: "vs",
           minimap: { enabled: false },
@@ -2452,10 +3543,18 @@
           smoothScrolling: true,
           roundedSelection: false,
           scrollBeyondLastLine: false,
+          wordWrap: state.editorWordWrap ? "on" : "off",
+          scrollbar: {
+            horizontal: state.editorWordWrap ? "hidden" : "auto",
+            alwaysConsumeMouseWheel: false,
+          },
         });
         attachEditorCursorTracking();
         state.editorRuntime = "monaco";
         state.plainEditorEl = null;
+        applyEditorWrapPreference();
+        setEditorReadOnly(state.currentEditorReadOnly);
+        attachEditorAutoloadHooks();
         if (currentPath && state.models.has(currentPath)) {
           state.editor.setModel(state.models.get(currentPath).model);
           if (currentPosition?.lineNumber) {
@@ -2496,6 +3595,220 @@
 
       function renderStatusPills(status) {
         renderActiveEnvironmentSummary();
+      }
+
+      function currentLspStreamKey() {
+        if (!state.selectedId) {
+          return "";
+        }
+        const workspacePath = state.currentFilePath ? state.workspaceRoots.get(state.currentFilePath) || "" : "";
+        return `${state.selectedId}::${state.currentFilePath || ""}::${workspacePath}`;
+      }
+
+      function stopLspStatusStream() {
+        if (lspStatusStream) {
+          lspStatusStream.close();
+          lspStatusStream = null;
+        }
+        lspStatusStreamKey = "";
+      }
+
+      function handleLspStatusUpdate(payload) {
+        state.currentLspStatus = payload?.status || null;
+        state.lspStatusLastAt = Date.now();
+        if (state.currentFilePath && payload?.status?.workspacePath) {
+          state.workspaceRoots.set(state.currentFilePath, payload.status.workspacePath);
+        }
+        if (
+          state.currentFilePath &&
+          Array.isArray(payload?.diagnostics) &&
+          (!payload?.remotePath || payload.remotePath === state.currentFilePath)
+        ) {
+          setModelMarkers(state.currentFilePath, payload.diagnostics);
+        } else {
+          renderDiagnostics();
+        }
+        if (state.currentLspStatus?.connected && state.currentLspStatus?.initialized) {
+          state.lspRecoveryInFlight = false;
+          if (!state.lastIntelBackend) {
+            state.lastIntelBackend = payload?.backend || "pyright";
+          }
+        }
+        if (
+          state.selectedId &&
+          state.currentFilePath &&
+          !state.lspRecoveryInFlight &&
+          state.currentLspStatus &&
+          (!state.currentLspStatus.connected || !state.currentLspStatus.initialized)
+        ) {
+          void autoRecoverLsp();
+        }
+        if (state.appStatus) {
+          renderStatusPills(state.appStatus);
+        } else {
+          renderActiveEnvironmentSummary();
+        }
+      }
+
+      function startLspStatusStream(options = {}) {
+        if (!shouldUseLspForPath(state.currentFilePath || "")) {
+          stopLspStatusStream();
+          stopLspStatusPolling();
+          state.currentLspStatus = null;
+          return;
+        }
+        if (!state.selectedId || typeof EventSource === "undefined" || document.hidden) {
+          stopLspStatusStream();
+          startLspStatusPolling();
+          return;
+        }
+        const nextKey = currentLspStreamKey();
+        if (!options.forceRestart && lspStatusStream && lspStatusStreamKey === nextKey) {
+          return;
+        }
+        stopLspStatusStream();
+        const params = new URLSearchParams();
+        if (state.currentFilePath) {
+          params.set("path", state.currentFilePath);
+          const workspacePath = state.workspaceRoots.get(state.currentFilePath);
+          if (workspacePath) {
+            params.set("workspacePath", workspacePath);
+          }
+        }
+        const query = params.toString();
+        const stream = new EventSource(
+          `/api/environments/${encodeURIComponent(state.selectedId)}/lsp/stream${query ? `?${query}` : ""}`,
+        );
+        lspStatusStream = stream;
+        lspStatusStreamKey = nextKey;
+        stream.addEventListener("ready", (event) => {
+          try {
+            handleLspStatusUpdate(JSON.parse(event.data));
+          } catch (error) {
+            writePerfLog("lsp.stream.parse.error", {
+              environmentId: state.selectedId,
+              message: String(error),
+            });
+          }
+        });
+        stream.addEventListener("update", (event) => {
+          try {
+            handleLspStatusUpdate(JSON.parse(event.data));
+          } catch (error) {
+            writePerfLog("lsp.stream.parse.error", {
+              environmentId: state.selectedId,
+              message: String(error),
+            });
+          }
+        });
+        stream.addEventListener("error", (event) => {
+          stopLspStatusStream();
+          writePerfLog("lsp.stream.error", {
+            environmentId: state.selectedId,
+            message: String(event?.type || "stream error"),
+          });
+          startLspStatusPolling();
+        });
+      }
+
+      function stopAgentStatusStream() {
+        if (agentStatusStream) {
+          agentStatusStream.close();
+          agentStatusStream = null;
+        }
+      }
+
+      function handleAgentStatusUpdate(payload) {
+        state.currentAgentStatus = payload || null;
+        state.agentStatusLastAt = Date.now();
+        if (state.appStatus) {
+          renderStatusPills(state.appStatus);
+        } else {
+          renderActiveEnvironmentSummary();
+        }
+        renderEnvironments();
+      }
+
+      function startAgentStatusStream() {
+        if (!state.selectedId || typeof EventSource === "undefined") {
+          startAgentStatusPolling();
+          return;
+        }
+        stopAgentStatusStream();
+        const stream = new EventSource(
+          `/api/environments/${encodeURIComponent(state.selectedId)}/agent/stream`,
+        );
+        agentStatusStream = stream;
+        stream.addEventListener("ready", (event) => {
+          try {
+            const payload = JSON.parse(event.data);
+            handleAgentStatusUpdate(payload);
+          } catch (error) {
+            writePerfLog("agent.stream.parse.error", {
+              environmentId: state.selectedId,
+              message: String(error),
+            });
+          }
+        });
+        stream.addEventListener("update", (event) => {
+          try {
+            const payload = JSON.parse(event.data);
+            handleAgentStatusUpdate(payload);
+          } catch (error) {
+            writePerfLog("agent.stream.parse.error", {
+              environmentId: state.selectedId,
+              message: String(error),
+            });
+          }
+        });
+        stream.addEventListener("error", (event) => {
+          stopAgentStatusStream();
+          writePerfLog("agent.stream.error", {
+            environmentId: state.selectedId,
+            message: String(event?.type || "stream error"),
+          });
+          startAgentStatusPolling();
+        });
+      }
+
+      async function refreshAgentStatus(options = {}) {
+        if (!state.selectedId) {
+          state.currentAgentStatus = null;
+          return null;
+        }
+        const now = Date.now();
+        if (!options.force) {
+          if (state.agentStatusRequest) {
+            return state.agentStatusRequest;
+          }
+          if (state.agentStatusLastAt && now - state.agentStatusLastAt < 1000) {
+            return state.currentAgentStatus;
+          }
+        }
+        const request = (async () => {
+          try {
+            const payload = await getJson(
+              `/api/environments/${encodeURIComponent(state.selectedId)}/agent/status`,
+            );
+            handleAgentStatusUpdate(payload);
+          } catch (error) {
+            handleAgentStatusUpdate({
+              ok: false,
+              health: {
+                status: "offline",
+                terminalSessionCount: 0,
+                lspSessionCount: 0,
+                recentErrors: [String(error)],
+              },
+            });
+          } finally {
+            state.agentStatusLastAt = Date.now();
+            state.agentStatusRequest = null;
+          }
+          return state.currentAgentStatus;
+        })();
+        state.agentStatusRequest = request;
+        return request;
       }
 
       function diagnosticSeverityLabel(severity) {
@@ -2669,6 +3982,22 @@
         if (!state.selectedId) {
           return null;
         }
+        if (!shouldUseLspForPath(path, content)) {
+          return {
+            status: null,
+            diagnostics: [],
+            skipped: true,
+            skipReason: "unsupported-file",
+          };
+        }
+        if (isLargeFileForLsp(path, content)) {
+          return {
+            status: state.currentLspStatus,
+            diagnostics: [],
+            skipped: true,
+            skipReason: "large-file",
+          };
+        }
         const fingerprint = buildLspContentFingerprint(content);
         const cachedFingerprint = state.lspOpenCache.get(path);
         const inflight = state.lspOpenInflight.get(path);
@@ -2715,6 +4044,22 @@
       }
 
       async function ensureDocumentOpenInLsp(path, content, options = {}) {
+        if (!shouldUseLspForPath(path, content)) {
+          stopLspStatusStream();
+          clearLspUiForPath(path);
+          updateEditorMeta(path);
+          if (state.appStatus) {
+            renderStatusPills(state.appStatus);
+          } else {
+            renderActiveEnvironmentSummary();
+          }
+          return {
+            skipped: true,
+            skipReason: "unsupported-file",
+            diagnostics: [],
+            status: null,
+          };
+        }
         const lspSyncStartedAt = performance.now();
         try {
           const lspOpen = await openDocumentInLsp(path, content, options);
@@ -2729,9 +4074,10 @@
           }
           updateEditorMeta(path);
           if (Array.isArray(lspOpen?.diagnostics)) {
-            setCurrentDiagnostics(path, lspOpen.diagnostics);
+            setModelMarkers(path, lspOpen.diagnostics);
           }
-          if (options.scheduleDiagnostics !== false) {
+          startLspStatusStream({ forceRestart: true });
+          if (options.scheduleDiagnostics !== false && !lspStatusStream) {
             scheduleDiagnostics(path, options.diagnosticsDelay ?? 500);
           }
           if (state.appStatus) {
@@ -2764,6 +4110,11 @@
       }
 
       async function refreshLspStatus(options = {}) {
+        if (!shouldUseLspForPath(state.currentFilePath || "")) {
+          stopLspStatusStream();
+          state.currentLspStatus = null;
+          return null;
+        }
         if (!state.selectedId) {
           state.currentLspStatus = null;
           return;
@@ -2791,37 +4142,17 @@
             const payload = await getJson(
               `/api/environments/${encodeURIComponent(state.selectedId)}/lsp/status${suffix}`,
             );
-            state.currentLspStatus = payload.status || null;
-            if (payload.status?.connected && payload.status?.initialized) {
-              state.lspRecoveryInFlight = false;
-            }
-            if (!state.lastIntelBackend && payload.status?.initialized) {
-              state.lastIntelBackend = "pyright";
-            }
-            if (state.currentFilePath && Array.isArray(payload.diagnostics)) {
-              setCurrentDiagnostics(state.currentFilePath, payload.diagnostics);
-            } else {
-              renderDiagnostics();
-            }
-            if (
-              state.selectedId &&
-              state.currentFilePath &&
-              !state.lspRecoveryInFlight &&
-              payload.status &&
-              (!payload.status.connected || !payload.status.initialized)
-            ) {
-              void autoRecoverLsp();
-            }
+            handleLspStatusUpdate(payload);
           } catch (error) {
-            state.currentLspStatus = {
-              connected: false,
-              initialized: false,
-              lastError: String(error),
-            };
-            renderDiagnostics();
-            if (state.selectedId && state.currentFilePath && !state.lspRecoveryInFlight) {
-              void autoRecoverLsp();
-            }
+            handleLspStatusUpdate({
+              status: {
+                connected: false,
+                initialized: false,
+                lastError: String(error),
+              },
+              diagnostics: [],
+              remotePath: state.currentFilePath || "",
+            });
           } finally {
             state.lspStatusLastAt = Date.now();
             if (state.appStatus) {
@@ -2892,11 +4223,11 @@
         if (state.lspStatusPoller) {
           clearInterval(state.lspStatusPoller);
         }
-        if (document.hidden) {
+        if (document.hidden || lspStatusStream) {
           return;
         }
         state.lspStatusPoller = window.setInterval(() => {
-          if (document.hidden || !state.selectedId || !state.currentFilePath) {
+          if (document.hidden || !state.selectedId || lspStatusStream) {
             return;
           }
           void refreshLspStatus();
@@ -2907,6 +4238,28 @@
         if (state.lspStatusPoller) {
           clearInterval(state.lspStatusPoller);
           state.lspStatusPoller = null;
+        }
+      }
+
+      function startAgentStatusPolling() {
+        if (state.agentStatusPoller) {
+          clearInterval(state.agentStatusPoller);
+        }
+        if (agentStatusStream || document.hidden) {
+          return;
+        }
+        state.agentStatusPoller = window.setInterval(() => {
+          if (document.hidden || !state.selectedId || agentStatusStream) {
+            return;
+          }
+          void refreshAgentStatus();
+        }, 15000);
+      }
+
+      function stopAgentStatusPolling() {
+        if (state.agentStatusPoller) {
+          clearInterval(state.agentStatusPoller);
+          state.agentStatusPoller = null;
         }
       }
 
@@ -2983,6 +4336,11 @@
         log("Selected environment", result.selected);
         await refreshEnvironments({ warmStatuses: false });
         void probeEnvironmentStatus(result.selected, { quiet: true });
+        stopLspStatusPolling();
+        stopLspStatusStream();
+        stopAgentStatusPolling();
+        startAgentStatusStream();
+        void refreshAgentStatus({ force: true });
         await bootstrapLsp();
         await restoreEnvironmentSession(result.selected);
         persistSelectedEnvironmentSession();
@@ -3087,21 +4445,113 @@
         }
       }
 
-      async function fetchDirectoryEntries(remotePath) {
+      async function fetchDirectoryEntries(remotePath, options = {}) {
+        const offset = Number.isFinite(Number(options.offset)) ? Number(options.offset) : 0;
+        const append = options.append === true;
         const requestStartedAt = performance.now();
+        const params = new URLSearchParams({
+          path: remotePath,
+        });
+        if (offset > 0) {
+          params.set("offset", String(offset));
+        }
         const payload = await getJson(
-          `/api/environments/${encodeURIComponent(state.selectedId)}/files?path=${encodeURIComponent(remotePath)}`,
+          `/api/environments/${encodeURIComponent(state.selectedId)}/files?${params.toString()}`,
         );
         const entries = payload.entries || [];
-        state.explorerEntries.set(remotePath, entries);
+        const mergedEntries = append
+          ? [...(state.explorerEntries.get(remotePath) || []), ...entries]
+          : entries;
+        state.explorerEntries.set(remotePath, mergedEntries);
+        setDirectoryListingMeta(state.selectedId, remotePath, {
+          totalEntryCount: payload.totalEntryCount,
+          returnedEntryCount: payload.returnedEntryCount,
+          pageOffset: payload.pageOffset,
+          pageLimit: payload.pageLimit,
+          nextOffset: payload.nextOffset,
+          hasMore: payload.hasMore,
+        });
+        setDirectoryEntrySource(state.selectedId, remotePath, {
+          source: payload.cached ? "directory-cache" : "network-list",
+          childDirCountsComplete: payload.childDirCountsComplete !== false,
+        });
         writePerfLog("directory.fetch", {
           environmentId: state.selectedId,
           path: remotePath,
-          entryCount: entries.length,
+          entryCount: mergedEntries.length,
+          returnedEntryCount: entries.length,
+          offset,
+          hasMore: payload.hasMore === true,
+          totalEntryCount: Number.isFinite(Number(payload.totalEntryCount)) ? Number(payload.totalEntryCount) : mergedEntries.length,
+          cached: payload.cached === true,
+          stale: payload.stale === true,
+          hot: payload.hot === true,
           childDirCountsComplete: payload.childDirCountsComplete !== false,
           elapsedMs: Math.round(performance.now() - requestStartedAt),
         });
-        return entries;
+        if (!append) {
+          void enrichDirectoryEntriesInBackground(remotePath, entries);
+        }
+        return mergedEntries;
+      }
+
+      async function enrichDirectoryEntriesInBackground(remotePath, entries = []) {
+        if (!state.selectedId || !Array.isArray(entries) || !entries.length) {
+          return;
+        }
+        const hasCandidate = entries.some(
+          (entry) =>
+            entry?.isDirectory &&
+            typeof entry.childEntryCount === "number" &&
+            entry.childEntryCount >= 0 &&
+            entry.childEntryCount < 100,
+        );
+        if (!hasCandidate) {
+          return;
+        }
+        const enrichKey = makeDirectoryEnrichKey(state.selectedId, remotePath);
+        if (state.directoryEnrichInflight.has(enrichKey) || state.directoryEnrichCompleted.has(enrichKey)) {
+          return;
+        }
+        state.directoryEnrichInflight.add(enrichKey);
+        const enrichStartedAt = performance.now();
+        try {
+          const payload = await getJson(
+            `/api/environments/${encodeURIComponent(state.selectedId)}/files/enrich?path=${encodeURIComponent(remotePath)}`,
+          );
+          const directories = Array.isArray(payload?.directories) ? payload.directories : [];
+          for (const directory of directories) {
+            if (!directory?.path || !Array.isArray(directory.entries)) {
+              continue;
+            }
+            state.explorerEntries.set(directory.path, directory.entries);
+            setDirectoryEntrySource(state.selectedId, directory.path, {
+              source: directory.fromCache ? "prefetch-cache" : "prefetch-network",
+              parentPath: remotePath,
+              fromCache: directory.fromCache === true,
+              childDirCountsComplete: directory.childDirCountsComplete !== false,
+            });
+          }
+          state.directoryEnrichCompleted.add(enrichKey);
+          writePerfLog("directory.enrich", {
+            environmentId: state.selectedId,
+            path: remotePath,
+            prefetchedCount: directories.length,
+            elapsedMs: Math.round(performance.now() - enrichStartedAt),
+          });
+          if (directories.length) {
+            renderExplorer({ preserveScroll: true });
+          }
+        } catch (error) {
+          writePerfLog("directory.enrich.error", {
+            environmentId: state.selectedId,
+            path: remotePath,
+            elapsedMs: Math.round(performance.now() - enrichStartedAt),
+            message: String(error),
+          });
+        } finally {
+          state.directoryEnrichInflight.delete(enrichKey);
+        }
       }
 
       async function toggleDirectoryEntry(entryPath) {
@@ -3111,20 +4561,21 @@
         if (state.expandedDirs.has(entryPath)) {
           state.expandedDirs.delete(entryPath);
           renderExplorer();
+          startExplorerWatchStream({ forceRestart: true });
           return;
         }
         state.expandedDirs.add(entryPath);
+        const hadEntriesBeforeExpand = state.explorerEntries.has(entryPath);
         if (!state.explorerEntries.has(entryPath) && !state.loadingDirs.has(entryPath)) {
           const expandStartedAt = performance.now();
           state.loadingDirs.add(entryPath);
           renderExplorer();
           try {
             const entries = await fetchDirectoryEntries(entryPath);
-            writePerfLog("directory.expand", {
-              environmentId: state.selectedId,
-              path: entryPath,
-              entryCount: entries.length,
+            logDirectoryExpand(state.selectedId, entryPath, {
+              entries,
               totalElapsedMs: Math.round(performance.now() - expandStartedAt),
+              usedWarmEntries: false,
             });
           } catch (error) {
             state.expandedDirs.delete(entryPath);
@@ -3138,15 +4589,80 @@
           } finally {
             state.loadingDirs.delete(entryPath);
           }
+        } else if (hadEntriesBeforeExpand) {
+          logDirectoryExpand(state.selectedId, entryPath, {
+            entries: state.explorerEntries.get(entryPath) || [],
+            totalElapsedMs: 0,
+            usedWarmEntries: true,
+          });
         }
         renderExplorer();
+        startExplorerWatchStream({ forceRestart: true });
+      }
+
+      async function loadMoreDirectoryEntries(remotePath) {
+        if (!state.selectedId) {
+          return;
+        }
+        const pageKey = makeDirectoryStateKey(state.selectedId, remotePath);
+        if (state.loadingDirectoryPages.has(pageKey)) {
+          return;
+        }
+        const meta = getDirectoryListingMeta(state.selectedId, remotePath);
+        if (!meta?.hasMore) {
+          return;
+        }
+        state.loadingDirectoryPages.add(pageKey);
+        renderExplorer({ preserveScroll: true });
+        try {
+          await fetchDirectoryEntries(remotePath, {
+            offset: meta.nextOffset,
+            append: true,
+          });
+        } catch (error) {
+          writePerfLog("directory.fetchMore.error", {
+            environmentId: state.selectedId,
+            path: remotePath,
+            offset: meta.nextOffset,
+            message: String(error),
+          });
+          log("Directory page load failed", { path: remotePath, message: String(error) });
+        } finally {
+          state.loadingDirectoryPages.delete(pageKey);
+          renderExplorer({ preserveScroll: true });
+        }
       }
 
       function treeIndent(depth) {
         return 12 + depth * 16;
       }
 
-      function appendExplorerEntries(container, entries, depth = 0) {
+      function appendDirectoryLoadMoreRow(container, remotePath, depth) {
+        const meta = getDirectoryListingMeta(state.selectedId, remotePath);
+        if (!meta?.hasMore) {
+          return;
+        }
+        const pageKey = makeDirectoryStateKey(state.selectedId, remotePath);
+        const loadingMore = state.loadingDirectoryPages.has(pageKey);
+        const row = document.createElement("div");
+        row.className = "entry tree";
+        row.style.paddingLeft = `${treeIndent(depth)}px`;
+        const loadedCount = state.explorerEntries.get(remotePath)?.length || 0;
+        row.innerHTML = `
+          <div class="entry-row">
+            <button class="secondary" type="button" ${loadingMore ? "disabled" : ""}>
+              ${loadingMore ? "Loading..." : `Load more (${loadedCount}/${meta.totalEntryCount || loadedCount})`}
+            </button>
+          </div>
+        `;
+        row.querySelector("button")?.addEventListener("click", (event) => {
+          event.stopPropagation();
+          void loadMoreDirectoryEntries(remotePath);
+        });
+        container.appendChild(row);
+      }
+
+      function appendExplorerEntries(container, entries, depth = 0, parentPath = "") {
         for (const entry of entries) {
           const item = document.createElement("div");
           item.className = "entry tree";
@@ -3182,8 +4698,11 @@
             container.appendChild(loading);
           }
           if (entry.isDirectory && isExpanded && childEntries.length) {
-            appendExplorerEntries(container, childEntries, depth + 1);
+            appendExplorerEntries(container, childEntries, depth + 1, entry.path);
           }
+        }
+        if (parentPath) {
+          appendDirectoryLoadMoreRow(container, parentPath, depth);
         }
       }
 
@@ -3196,6 +4715,7 @@
         renderActiveEnvironmentSummary();
         renderTerminalPanel();
         if (!state.selectedId) {
+          stopExplorerWatchStream();
           explorer.innerHTML = '<div class="muted">Select an environment first.</div>';
           explorer.dataset.renderPath = "";
           return;
@@ -3206,7 +4726,7 @@
           explorer.dataset.renderPath = state.currentPath || "";
           return;
         }
-        appendExplorerEntries(explorer, rootEntries, 0);
+        appendExplorerEntries(explorer, rootEntries, 0, state.currentPath || "");
         const nextPath = state.currentPath || "";
         explorer.dataset.renderPath = nextPath;
         if (preserveScroll && previousPath === nextPath) {
@@ -3230,8 +4750,12 @@
           return;
         }
         const workspaceRoot = state.workspaceRoots.get(path);
-
-        const parts = [`${guessLanguage(path)}`, `${modelState.model.getValue().length} chars`];
+        const largeFileState = getLargeFileState(path);
+        const basicMode = isLargeFileBasicModePath(path);
+        const parts = [basicMode ? "basic mode" : guessLanguage(path), `${modelState.model.getValue().length} chars`];
+        if (largeFileState) {
+          parts.push(largeFileState.truncated ? "preview" : "large");
+        }
         if (workspaceRoot) {
           parts.push(`${workspaceRoot}`);
         }
@@ -3271,6 +4795,9 @@
 
       function resetEditorWorkspaceState(previousEnvId = state.selectedId) {
         stashCurrentEnvironmentViewState(previousEnvId);
+        stopExplorerWatchStream();
+        stopLspStatusStream();
+        closeXtermSocket();
         for (const [, timer] of state.changeTimers.entries()) {
           clearTimeout(timer);
         }
@@ -3293,19 +4820,31 @@
         state.diagnosticsTimers.clear();
         state.currentDiagnostics = [];
         state.currentLspStatus = null;
+        state.currentAgentStatus = null;
         state.lastIntelBackend = null;
+        state.directoryListingMeta.clear();
+        state.directoryEnrichInflight.clear();
+        state.directoryEnrichCompleted.clear();
+        state.directoryEntrySources.clear();
+        state.directoryFirstExpandLogged.clear();
+        state.loadingDirectoryPages.clear();
         state.lspStatusRequest = null;
+        state.agentStatusRequest = null;
         state.lspStatusLastAt = 0;
+        state.agentStatusLastAt = 0;
         state.lspRecoveryInFlight = false;
         state.lspOpenCache.clear();
         state.lspOpenInflight.clear();
+        state.largeFileStatesByPath.clear();
         clearConflictState();
         if (state.editor) {
           state.editor.setModel(null);
         }
+        setEditorReadOnly(false);
         currentFileLabel.textContent = "No file open";
         renderTabs();
         renderDiagnostics();
+        updateLargeFileBanner();
         if (state.appStatus) {
           renderStatusPills(state.appStatus);
         }
@@ -3364,6 +4903,7 @@
         rememberCurrentViewState();
         state.editor.setModel(modelState.model);
         state.currentFilePath = path;
+        setEditorReadOnly(Boolean(getLargeFileState(path)?.truncated));
         currentFileLabel.textContent = path;
         const viewState = state.viewStates.get(path);
         if (viewState) {
@@ -3372,12 +4912,19 @@
         updateEditorMeta(path);
         renderTabs();
         renderDiagnostics();
+        updateLargeFileBanner();
         state.editor.focus();
         persistSelectedEnvironmentSession();
-        void ensureDocumentOpenInLsp(path, modelState.model.getValue(), {
-          allowRecovery: true,
-          scheduleDiagnostics: true,
-        });
+        if (shouldUseLspForPath(path, modelState.model.getValue()) && !getLargeFileState(path)?.truncated) {
+          startLspStatusStream({ forceRestart: true });
+          void ensureDocumentOpenInLsp(path, modelState.model.getValue(), {
+            allowRecovery: true,
+            scheduleDiagnostics: true,
+          });
+        } else {
+          stopLspStatusStream();
+          clearLspUiForPath(path);
+        }
       }
 
       function closeTab(path) {
@@ -3391,6 +4938,7 @@
         state.workspaceRoots.delete(path);
         state.fileMetadata.delete(path);
         state.viewStates.delete(path);
+        state.largeFileStatesByPath.delete(path);
         const timer = state.changeTimers.get(path);
         if (timer) {
           clearTimeout(timer);
@@ -3417,9 +4965,11 @@
             currentFileLabel.textContent = "No file open";
             state.currentDiagnostics = [];
             renderDiagnostics();
+            stopLspStatusStream();
           }
         }
         renderTabs();
+        updateLargeFileBanner();
         persistSelectedEnvironmentSession();
         if (!state.currentFilePath) {
           void refreshLspStatus({ force: true });
@@ -3427,6 +4977,17 @@
       }
 
       function setModelMarkers(path, diagnostics) {
+        const pendingFirstDiagnosticsAt = state.firstDiagnosticsPending.get(path);
+        if (pendingFirstDiagnosticsAt) {
+          state.firstDiagnosticsPending.delete(path);
+          writePerfLog("file.firstDiagnostics", {
+            environmentId: state.selectedId,
+            path,
+            diagnosticCount: Array.isArray(diagnostics) ? diagnostics.length : 0,
+            elapsedMs: Math.round(performance.now() - pendingFirstDiagnosticsAt),
+            backend: state.currentLspStatus?.serverCommand ? "lsp" : "unknown",
+          });
+        }
         if (!state.monaco || state.editorRuntime !== "monaco") {
           setCurrentDiagnostics(path, diagnostics);
           return;
@@ -3447,8 +5008,28 @@
         setCurrentDiagnostics(path, diagnostics);
       }
 
+      function clearLspUiForPath(path) {
+        state.firstDiagnosticsPending.delete(path);
+        state.currentLspStatus = null;
+        if (state.monaco && state.editorRuntime === "monaco") {
+          const modelState = state.models.get(path);
+          if (modelState) {
+            state.monaco.editor.setModelMarkers(modelState.model, "remote-lsp", []);
+          }
+        }
+        if (path === state.currentFilePath) {
+          setCurrentDiagnostics(path, []);
+        }
+      }
+
       function scheduleDiagnostics(path, delay = 700) {
+        if (!shouldUseLspForPath(path, state.models.get(path)?.model?.getValue?.() || null)) {
+          return;
+        }
         if (path !== state.currentFilePath) {
+          return;
+        }
+        if (lspStatusStream) {
           return;
         }
         const existing = state.diagnosticsTimers.get(path);
@@ -3865,6 +5446,7 @@
         if (state.currentLspStatus?.initialized) {
           state.lastIntelBackend = state.lastIntelBackend || "pyright";
         }
+        startLspStatusStream({ forceRestart: true });
         if (state.appStatus) {
           renderStatusPills(state.appStatus);
         }
@@ -3876,16 +5458,27 @@
 
       async function syncDocument(path, content) {
         if (!state.selectedId) return;
+        if (!shouldUseLspForPath(path, content)) {
+          return;
+        }
+        if (isLargeFileForLsp(path, content)) {
+          return;
+        }
         await postJson(`/api/environments/${encodeURIComponent(state.selectedId)}/lsp/change`, {
           path,
           content,
         });
         state.lspOpenCache.set(path, buildLspContentFingerprint(content));
-        scheduleDiagnostics(path, 500);
+        if (!lspStatusStream) {
+          scheduleDiagnostics(path, 500);
+        }
       }
 
       function attachModelListeners(path, model) {
         const disposable = model.onDidChangeContent(() => {
+          if (state.suppressModelSyncPath === path) {
+            return;
+          }
           for (const key of [...state.definitionCache.keys()]) {
             if (key.startsWith(`${path}::`)) {
               state.definitionCache.delete(key);
@@ -3899,7 +5492,11 @@
           renderTabs();
           const handle = window.setTimeout(async () => {
             try {
-              await syncDocument(path, model.getValue());
+              const content = model.getValue();
+              if (!shouldUseLspForPath(path, content)) {
+                return;
+              }
+              await syncDocument(path, content);
               editorMeta.textContent = `${path} | unsaved local edits synchronized to remote LSP`;
             } catch (error) {
               log("LSP sync failed", { message: String(error) });
@@ -3912,8 +5509,8 @@
 
       async function ensureModel(path, content) {
         let modelState = state.models.get(path);
+        const language = editorLanguageForPath(path);
         if (!modelState) {
-          const language = guessLanguage(path);
           const model =
             state.editorRuntime === "monaco" && state.monaco
               ? state.monaco.editor.createModel(content, language, state.monaco.Uri.parse(remoteUri(path)))
@@ -3922,7 +5519,19 @@
           modelState = { model, listener };
           state.models.set(path, modelState);
         } else if (modelState.model.getValue() !== content) {
-          modelState.model.setValue(content);
+          state.suppressModelSyncPath = path;
+          try {
+            modelState.model.setValue(content);
+          } finally {
+            state.suppressModelSyncPath = null;
+          }
+        }
+        if (state.monaco?.editor?.setModelLanguage && modelState?.model) {
+          try {
+            state.monaco.editor.setModelLanguage(modelState.model, language);
+          } catch {
+            // ignore language update failures
+          }
         }
         return modelState.model;
       }
@@ -3937,12 +5546,43 @@
           createPlainEditor();
         }
         void prewarmMonaco();
-        const payload = await getJson(
-          `/api/environments/${encodeURIComponent(state.selectedId)}/file?path=${encodeURIComponent(path)}`,
+        const requestParams = new URLSearchParams({ path });
+        const requestedPreviewBytes = estimateInitialPreviewBytes(path);
+        if (!options.forceFull) {
+          requestParams.set("maxBytes", String(requestedPreviewBytes));
+        }
+        let payload = await getJson(
+          `/api/environments/${encodeURIComponent(state.selectedId)}/file?${requestParams.toString()}`,
         );
+        if (
+          !options.forceFull &&
+          payload.file?.preview?.truncated &&
+          Number(payload.file?.metadata?.size || 0) <= LARGE_FILE_BASIC_MODE_MIN_BYTES
+        ) {
+          payload = await getJson(
+            `/api/environments/${encodeURIComponent(state.selectedId)}/file?path=${encodeURIComponent(path)}`,
+          );
+        }
         const fileReadElapsedMs = Math.round(performance.now() - openStartedAt);
-        const model = await ensureModel(path, payload.file.content);
         state.fileMetadata.set(path, payload.file.metadata || null);
+        const preview = payload.file?.preview || null;
+        const isLargePreview = Boolean(preview?.truncated);
+        const totalSize = payload.file?.metadata?.size || payload.file?.content?.length || 0;
+        const isBasicMode = isLargePreview || totalSize > LARGE_FILE_BASIC_MODE_MIN_BYTES;
+        if (isBasicMode) {
+          state.largeFileStatesByPath.set(path, {
+            path,
+            loadedBytes: preview?.nextOffset || totalSize,
+            totalSize,
+            nextOffset: preview?.nextOffset || 0,
+            truncated: Boolean(preview?.truncated),
+            loading: false,
+            openingFull: false,
+          });
+        } else {
+          state.largeFileStatesByPath.delete(path);
+        }
+        const model = await ensureModel(path, payload.file.content);
         if (!state.openTabs.includes(path)) {
           state.openTabs.push(path);
         }
@@ -3951,9 +5591,11 @@
           rememberCurrentViewState();
           state.editor.setModel(model);
           state.currentFilePath = path;
+          setEditorReadOnly(Boolean(getLargeFileState(path)?.truncated));
           currentFileLabel.textContent = path;
           updateEditorMeta(path);
           renderTabs();
+          updateLargeFileBanner();
           if (options.line) {
             focusEditorLocation(options.line, options.column || 1);
           } else {
@@ -3963,7 +5605,11 @@
             }
           }
           state.editor.layout();
+          if (!shouldUseLspForPath(path, model.getValue())) {
+            clearLspUiForPath(path);
+          }
           renderDiagnostics();
+          maybeAutoloadLargeFileFromScroll();
         }
         if (!options.quiet) {
           log(`Opened ${path}`, {
@@ -3988,11 +5634,95 @@
           }
         }
         if (!options.suppressLspOpen) {
-          void ensureDocumentOpenInLsp(path, payload.file.content, {
-            allowRecovery: true,
-            scheduleDiagnostics: true,
-          });
+          if (shouldUseLspForPath(path, payload.file.content) && !isLargePreview) {
+            state.firstDiagnosticsPending.set(path, performance.now());
+            void ensureDocumentOpenInLsp(path, payload.file.content, {
+              allowRecovery: true,
+              scheduleDiagnostics: true,
+            });
+          } else {
+            stopLspStatusStream();
+            clearLspUiForPath(path);
+          }
         }
+      }
+
+      async function loadMoreCurrentLargeFile() {
+        const preview = getLargeFileState();
+        if (!state.selectedId || !state.currentFilePath || !preview?.truncated || preview.loading) {
+          return;
+        }
+        preview.loading = true;
+        updateLargeFileBanner();
+        try {
+          const params = new URLSearchParams({
+            path: state.currentFilePath,
+            offset: String(preview.nextOffset || 0),
+            maxBytes: String(estimateAutoloadChunkBytes(state.currentFilePath)),
+          });
+          const payload = await getJson(
+            `/api/environments/${encodeURIComponent(state.selectedId)}/file?${params.toString()}`,
+          );
+          const modelState = state.models.get(state.currentFilePath);
+          if (modelState) {
+            state.suppressModelSyncPath = state.currentFilePath;
+            try {
+              modelState.model.setValue(modelState.model.getValue() + (payload.file?.content || ""));
+            } finally {
+              state.suppressModelSyncPath = null;
+            }
+          }
+          preview.loadedBytes = payload.file?.preview?.nextOffset || preview.loadedBytes;
+          preview.nextOffset = payload.file?.preview?.nextOffset || preview.nextOffset;
+          preview.truncated = Boolean(payload.file?.preview?.truncated);
+          if (!preview.truncated) {
+            setEditorReadOnly(false);
+            if (modelState && shouldUseLspForPath(state.currentFilePath, modelState.model.getValue())) {
+              state.firstDiagnosticsPending.set(state.currentFilePath, performance.now());
+              void ensureDocumentOpenInLsp(state.currentFilePath, modelState.model.getValue(), {
+                allowRecovery: true,
+                scheduleDiagnostics: true,
+              });
+            }
+          }
+          updateEditorMeta(state.currentFilePath);
+        } finally {
+          preview.loading = false;
+          updateLargeFileBanner();
+          maybeAutoloadLargeFileFromScroll();
+        }
+      }
+
+      async function openCurrentFileFully() {
+        const preview = getLargeFileState();
+        if (!state.currentFilePath || !preview?.truncated || preview.openingFull) {
+          return;
+        }
+        preview.openingFull = true;
+        updateLargeFileBanner();
+        try {
+          await openRemoteFile(state.currentFilePath, {
+            forceFull: true,
+            suppressLspOpen: false,
+          });
+          setEditorReadOnly(false);
+        } finally {
+          const currentPreview = getLargeFileState();
+          if (currentPreview) {
+            currentPreview.openingFull = false;
+          }
+          updateLargeFileBanner();
+        }
+      }
+
+      async function revealLargeFileEnd() {
+        const preview = getLargeFileState();
+        if (preview?.truncated) {
+          await openCurrentFileFully();
+        }
+        requestAnimationFrame(() => {
+          scrollEditorToBottom();
+        });
       }
 
       async function revealRemoteLocation(location, options = {}) {
@@ -4098,12 +5828,14 @@
 
       async function loadDirectory() {
         if (!state.selectedId || !state.currentPath) {
+          stopExplorerWatchStream();
           renderExplorer();
           return;
         }
         state.expandedDirs.clear();
         await fetchDirectoryEntries(state.currentPath);
         renderExplorer();
+        startExplorerWatchStream({ forceRestart: true });
         persistSelectedEnvironmentSession();
         void refreshLspStatus();
       }
@@ -4371,13 +6103,15 @@
         await loadStoredSessions();
         state.preferredEnvironmentId = window.localStorage.getItem(LAST_ENV_STORAGE_KEY);
         createPlainEditor();
+        applyEditorWrapPreference();
         void prewarmMonaco();
         renderTabs();
         renderDiagnostics();
         renderTerminalPanel();
         const status = await getJson("/api/status");
         renderStatusPills(status);
-        startLspStatusPolling();
+        startLspStatusStream();
+        startAgentStatusStream();
         await refreshEnvironments({ warmStatuses: false });
       }
 
@@ -4446,6 +6180,22 @@
 
       document.getElementById("bootstrapLspButton").onclick = bootstrapLsp;
       document.getElementById("saveButton").onclick = saveCurrentFile;
+      toggleWrapButton.onclick = () => {
+        state.editorWordWrap = !state.editorWordWrap;
+        applyEditorWrapPreference();
+      };
+      loadMoreFileButton.onclick = () => {
+        void loadMoreCurrentLargeFile();
+      };
+      openFullFileButton.onclick = () => {
+        void openCurrentFileFully();
+      };
+      scrollTopFileButton.onclick = () => {
+        scrollEditorToTop();
+      };
+      scrollEndFileButton.onclick = () => {
+        void revealLargeFileEnd();
+      };
       toggleTerminalsButton.onclick = () => {
         state.terminalsVisible = !state.terminalsVisible;
         if (state.terminalsVisible) {
@@ -4456,10 +6206,41 @@
       newTerminalButton.onclick = () => {
                     addTerminalForCurrentEnvironment();
                   };
+      copyTerminalButton.onclick = () => {
+        void copyTerminalSelection();
+      };
+      pasteTerminalButton.onclick = () => {
+        void pasteIntoTerminal();
+      };
+      clearTerminalButton.onclick = () => {
+        clearActiveTerminalDisplay();
+      };
                   terminalRunButton.onclick = () => {
         void runActiveTerminalCommand();
       };
       terminalInput.addEventListener("keydown", (event) => {
+        if (event.key === "ArrowUp" || event.key === "ArrowDown") {
+          const history = getTerminalHistory();
+          if (!history.length) {
+            return;
+          }
+          event.preventDefault();
+          const currentIndex = state.terminalHistoryIndexByEnv.get(state.selectedId) ?? -1;
+          let nextIndex = currentIndex;
+          if (event.key === "ArrowUp") {
+            nextIndex = currentIndex < 0 ? history.length - 1 : Math.max(0, currentIndex - 1);
+          } else {
+            nextIndex = currentIndex < 0 ? -1 : currentIndex + 1;
+            if (nextIndex >= history.length) {
+              nextIndex = -1;
+            }
+          }
+          state.terminalHistoryIndexByEnv.set(state.selectedId, nextIndex);
+          terminalInput.value = nextIndex >= 0 ? history[nextIndex] : "";
+          const end = terminalInput.value.length;
+          terminalInput.setSelectionRange(end, end);
+          return;
+        }
         if (event.key === "Enter" && !event.shiftKey) {
           event.preventDefault();
           void runActiveTerminalCommand();
@@ -4531,15 +6312,25 @@
       // Handle resize
       window.addEventListener("resize", () => {
         applyWorkspaceGridLayout();
+        void resizeActiveTerminal();
       });
 
       document.addEventListener("visibilitychange", () => {
         if (document.hidden) {
+          stopExplorerWatchStream();
           stopLspStatusPolling();
+          stopLspStatusStream();
+          stopAgentStatusPolling();
+          stopAgentStatusStream();
+          closeXtermSocket();
           return;
         }
-        startLspStatusPolling();
+        startExplorerWatchStream({ forceRestart: true });
+        startLspStatusStream();
+        startAgentStatusStream();
         void refreshLspStatus();
+        void refreshAgentStatus();
+        renderTerminalPanel();
       });
       applyWorkspaceGridLayout();
 

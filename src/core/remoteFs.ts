@@ -2,6 +2,17 @@ import { FileEntry, SFTPWrapper } from "ssh2";
 import { perfLog } from "./perfLog";
 import { acquireSshLease, environmentCacheKey, execSshCommand, releaseSshLease, SshLease, trimLogText } from "./sshSessionPool";
 import { EnvironmentRecord, RemoteFileMetadata, RemoteFileWriteResult, RemoteTextFile } from "./types";
+import {
+  createDirectoryViaRemoteAgent,
+  deleteDirectoryViaRemoteAgent,
+  deleteFileViaRemoteAgent,
+  isRemoteAgentEnabled,
+  listDirectoryViaRemoteAgent,
+  pathExistsViaRemoteAgent,
+  readFileViaRemoteAgent,
+  statPathViaRemoteAgent,
+  writeFileViaRemoteAgent,
+} from "./remoteAgent";
 
 export interface RemoteDirectoryEntry {
   name: string;
@@ -62,6 +73,7 @@ function scheduleSessionDisposal(environment: EnvironmentRecord, cacheKey: strin
       logLabel: "shared-sftp",
     });
   }, SFTP_IDLE_TIMEOUT_MS);
+  session.idleTimer.unref?.();
 }
 
 async function connectSftp(
@@ -427,6 +439,29 @@ export async function listRemoteDirectory(
 ): Promise<{ entries: RemoteDirectoryEntry[]; childDirCountsComplete: boolean }> {
   const startedAt = Date.now();
   const includeFileSizes = options.includeFileSizes ?? false;
+  if (isRemoteAgentEnabled()) {
+    try {
+      const agentResult = await listDirectoryViaRemoteAgent(environment, remotePath, options);
+      perfLog("remoteFs.readdir", {
+        hostAlias: environment.hostAlias,
+        remotePath,
+        entryCount: agentResult.entries.length,
+        readdirElapsedMs: Date.now() - startedAt,
+        totalElapsedMs: Date.now() - startedAt,
+        via: "agent",
+        includeFileSizes,
+      });
+      return agentResult;
+    } catch (error) {
+      perfLog("remoteFs.readdir.agentFallback", {
+        hostAlias: environment.hostAlias,
+        remotePath,
+        elapsedMs: Date.now() - startedAt,
+        fallbackReason: "agent-listDir-failed",
+        message: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
   const fastPathResult = await tryListRemoteDirectoryViaExec(environment, remotePath, options);
   if (fastPathResult) {
     perfLog("remoteFs.readdir", {
@@ -482,8 +517,38 @@ export async function listRemoteDirectory(
 export async function readRemoteTextFile(
   environment: EnvironmentRecord,
   remotePath: string,
+  options: {
+    offset?: number;
+    maxBytes?: number;
+  } = {},
 ): Promise<RemoteTextFile> {
   const startedAt = Date.now();
+  if (isRemoteAgentEnabled()) {
+    try {
+      const agentResult = await readFileViaRemoteAgent(environment, remotePath, options);
+      perfLog("remoteFs.readFile", {
+        hostAlias: environment.hostAlias,
+        remotePath,
+        size: agentResult.metadata.size,
+        statElapsedMs: 0,
+        readElapsedMs: Date.now() - startedAt,
+        totalElapsedMs: Date.now() - startedAt,
+        via: "agent",
+        offset: options.offset ?? 0,
+        maxBytes: options.maxBytes ?? 0,
+        truncated: agentResult.preview?.truncated ?? false,
+      });
+      return agentResult;
+    } catch (error) {
+      perfLog("remoteFs.readFile.agentFallback", {
+        hostAlias: environment.hostAlias,
+        remotePath,
+        elapsedMs: Date.now() - startedAt,
+        fallbackReason: "agent-readFile-failed",
+        message: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
   const fastPathResult = await tryReadRemoteTextFileViaExec(environment, remotePath);
   if (fastPathResult) {
     perfLog("remoteFs.readFile", {
@@ -503,9 +568,18 @@ export async function readRemoteTextFile(
     const metadata = await statRemotePath(environment, remotePath, sftp);
     const statElapsedMs = Date.now() - statStartedAt;
     const readStartedAt = Date.now();
+    const offset = Math.max(0, options.offset ?? 0);
+    const maxBytes = Math.max(0, options.maxBytes ?? 0);
     const content = await new Promise<string>((resolve, reject) => {
       const chunks: Buffer[] = [];
-      const stream = sftp.createReadStream(remotePath, { encoding: "utf8" });
+      const streamOptions: { encoding: "utf8"; start?: number; end?: number } = { encoding: "utf8" };
+      if (offset > 0) {
+        streamOptions.start = offset;
+      }
+      if (maxBytes > 0) {
+        streamOptions.end = Math.max(offset, offset + maxBytes - 1);
+      }
+      const stream = sftp.createReadStream(remotePath, streamOptions);
       stream.on("data", (chunk: Buffer | string) => {
         chunks.push(Buffer.from(chunk));
       });
@@ -520,12 +594,22 @@ export async function readRemoteTextFile(
       readElapsedMs: Date.now() - readStartedAt,
       totalElapsedMs: Date.now() - startedAt,
       via: "sftp",
+      offset,
+      maxBytes,
+      truncated: maxBytes > 0 ? offset + Buffer.byteLength(content, "utf8") < metadata.size : false,
     });
 
+    const bytesRead = Buffer.byteLength(content, "utf8");
     return {
       path: remotePath,
       content,
       metadata,
+      preview: {
+        offset,
+        bytesRead,
+        nextOffset: offset + bytesRead,
+        truncated: maxBytes > 0 ? offset + bytesRead < metadata.size : false,
+      },
     };
   } finally {
     await finalizeSftpUse(environment, lease);
@@ -562,6 +646,29 @@ export async function getRemoteFileMetadata(
   environment: EnvironmentRecord,
   remotePath: string,
 ): Promise<RemoteFileMetadata> {
+  const startedAt = Date.now();
+  if (isRemoteAgentEnabled()) {
+    try {
+      const metadata = await statPathViaRemoteAgent(environment, remotePath);
+      perfLog("remoteFs.stat", {
+        hostAlias: environment.hostAlias,
+        remotePath,
+        size: metadata.size,
+        modifiedTimeMs: metadata.modifiedTimeMs,
+        totalElapsedMs: Date.now() - startedAt,
+        via: "agent",
+      });
+      return metadata;
+    } catch (error) {
+      perfLog("remoteFs.stat.agentFallback", {
+        hostAlias: environment.hostAlias,
+        remotePath,
+        elapsedMs: Date.now() - startedAt,
+        fallbackReason: "agent-stat-failed",
+        message: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
   return statRemotePath(environment, remotePath);
 }
 
@@ -570,6 +677,26 @@ export async function writeRemoteTextFile(
   remotePath: string,
   content: string,
 ): Promise<RemoteFileWriteResult> {
+  if (isRemoteAgentEnabled()) {
+    try {
+      const startedAt = Date.now();
+      const agentResult = await writeFileViaRemoteAgent(environment, remotePath, content);
+      perfLog("remoteFs.writeFile", {
+        hostAlias: environment.hostAlias,
+        remotePath,
+        bytesWritten: agentResult.bytesWritten,
+        totalElapsedMs: Date.now() - startedAt,
+        via: "agent",
+      });
+      return agentResult;
+    } catch (error) {
+      perfLog("remoteFs.writeFile.agentFallback", {
+        hostAlias: environment.hostAlias,
+        remotePath,
+        message: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
   const { lease, sftp } = await connectSftp(environment);
   try {
     const bytesWritten = Buffer.byteLength(content, "utf8");
@@ -597,6 +724,27 @@ export async function deleteRemoteFile(
   environment: EnvironmentRecord,
   remotePath: string,
 ): Promise<void> {
+  const startedAt = Date.now();
+  if (isRemoteAgentEnabled()) {
+    try {
+      await deleteFileViaRemoteAgent(environment, remotePath);
+      perfLog("remoteFs.deleteFile", {
+        hostAlias: environment.hostAlias,
+        remotePath,
+        totalElapsedMs: Date.now() - startedAt,
+        via: "agent",
+      });
+      return;
+    } catch (error) {
+      perfLog("remoteFs.deleteFile.agentFallback", {
+        hostAlias: environment.hostAlias,
+        remotePath,
+        elapsedMs: Date.now() - startedAt,
+        fallbackReason: "agent-deleteFile-failed",
+        message: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
   const { lease, sftp } = await connectSftp(environment);
   try {
     await new Promise<void>((resolve, reject) => {
@@ -611,6 +759,8 @@ export async function deleteRemoteFile(
     perfLog("remoteFs.deleteFile", {
       hostAlias: environment.hostAlias,
       remotePath,
+      totalElapsedMs: Date.now() - startedAt,
+      via: "sftp",
     });
   } finally {
     await finalizeSftpUse(environment, lease);
@@ -621,6 +771,27 @@ export async function deleteRemoteDirectory(
   environment: EnvironmentRecord,
   remotePath: string,
 ): Promise<void> {
+  const startedAt = Date.now();
+  if (isRemoteAgentEnabled()) {
+    try {
+      await deleteDirectoryViaRemoteAgent(environment, remotePath);
+      perfLog("remoteFs.deleteDirectory", {
+        hostAlias: environment.hostAlias,
+        remotePath,
+        totalElapsedMs: Date.now() - startedAt,
+        via: "agent",
+      });
+      return;
+    } catch (error) {
+      perfLog("remoteFs.deleteDirectory.agentFallback", {
+        hostAlias: environment.hostAlias,
+        remotePath,
+        elapsedMs: Date.now() - startedAt,
+        fallbackReason: "agent-deleteDirectory-failed",
+        message: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
   const { lease, sftp } = await connectSftp(environment);
   try {
     await new Promise<void>((resolve, reject) => {
@@ -635,6 +806,8 @@ export async function deleteRemoteDirectory(
     perfLog("remoteFs.deleteDirectory", {
       hostAlias: environment.hostAlias,
       remotePath,
+      totalElapsedMs: Date.now() - startedAt,
+      via: "sftp",
     });
   } finally {
     await finalizeSftpUse(environment, lease);
@@ -645,6 +818,27 @@ export async function createRemoteDirectory(
   environment: EnvironmentRecord,
   remotePath: string,
 ): Promise<void> {
+  const startedAt = Date.now();
+  if (isRemoteAgentEnabled()) {
+    try {
+      await createDirectoryViaRemoteAgent(environment, remotePath);
+      perfLog("remoteFs.createDirectory", {
+        hostAlias: environment.hostAlias,
+        remotePath,
+        totalElapsedMs: Date.now() - startedAt,
+        via: "agent",
+      });
+      return;
+    } catch (error) {
+      perfLog("remoteFs.createDirectory.agentFallback", {
+        hostAlias: environment.hostAlias,
+        remotePath,
+        elapsedMs: Date.now() - startedAt,
+        fallbackReason: "agent-createDirectory-failed",
+        message: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
   const { lease, sftp } = await connectSftp(environment);
   try {
     await new Promise<void>((resolve, reject) => {
@@ -659,6 +853,8 @@ export async function createRemoteDirectory(
     perfLog("remoteFs.createDirectory", {
       hostAlias: environment.hostAlias,
       remotePath,
+      totalElapsedMs: Date.now() - startedAt,
+      via: "sftp",
     });
   } finally {
     await finalizeSftpUse(environment, lease);
@@ -669,6 +865,28 @@ export async function remotePathExists(
   environment: EnvironmentRecord,
   remotePath: string,
 ): Promise<boolean> {
+  const startedAt = Date.now();
+  if (isRemoteAgentEnabled()) {
+    try {
+      const exists = await pathExistsViaRemoteAgent(environment, remotePath);
+      perfLog("remoteFs.exists", {
+        hostAlias: environment.hostAlias,
+        remotePath,
+        exists,
+        totalElapsedMs: Date.now() - startedAt,
+        via: "agent",
+      });
+      return exists;
+    } catch (error) {
+      perfLog("remoteFs.exists.agentFallback", {
+        hostAlias: environment.hostAlias,
+        remotePath,
+        elapsedMs: Date.now() - startedAt,
+        fallbackReason: "agent-exists-failed",
+        message: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
   const { lease, sftp } = await connectSftp(environment);
   try {
     const exists = await new Promise<boolean>((resolve, reject) => {
@@ -683,6 +901,13 @@ export async function remotePathExists(
         }
         resolve(true);
       });
+    });
+    perfLog("remoteFs.exists", {
+      hostAlias: environment.hostAlias,
+      remotePath,
+      exists,
+      totalElapsedMs: Date.now() - startedAt,
+      via: "sftp",
     });
     return exists;
   } finally {
